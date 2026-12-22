@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>回复分析 · 闲鱼客服</title>
+  <link rel="stylesheet" href="/static/traces.css">
+  <script defer src="/static/traces.js"></script>
+</head>
+<body>
+  <header><nav>
+    <a href="/dashboard">← 管理看板</a>
+    <h1>回复分析</h1>
+    <span>{{ '模拟测试' if config.CHAT_SIMULATION else '正式客服' }}</span>
+    <a id="scope" hidden href="/traces">全部会话</a>
+    <button id="refresh">刷新</button>
+  </nav></header>
+  <main>
+    <div class="controls">
+      <strong id="range">最近 50 轮</strong>
+      <label>筛选
+        <select id="filter">
+          <option value="all">全部结果</option>
+          <option value="fallback">备用文案</option>
+          <option value="model">模型措辞</option>
+          <option value="direct">直接回复</option>
+          <option value="manual">静默转人工</option>
+          <option value="failure">异常或中断</option>
+          <option value="bad">有误或已修正</option>
+          <option value="rated">已评价</option>
+          <option value="flagged">已标注问题节点</option>
+        </select>
+      </label>
+      <button id="more" hidden>载入更早的 50 轮</button>
+      <label><input type="checkbox" id="include-text"> 导出时包含聊天原文和备注</label>
+      <button id="export" disabled>导出筛选结果</button>
+    </div>
+    {% if config.CHAT_SIMULATION %}
+    <p>模拟记录在测试服务正常退出时清理。可提前导出已载入的筛选结果，文件包含订房字段、耗时和评价。</p>
+    {% endif %}
+    <div id="status" role="status"></div>
+    <section id="summary" hidden>
+      <div id="stats"></div>
+      <details id="analysis">
+        <summary>按节点对比耗时与反馈</summary>
+        <p>只统计当前筛选中经过该节点的轮次。评价针对整条回复，“问题标注”只统计手动指定的节点。子步骤计入上一级耗时。</p>
+        <div class="scroll"><table>
+          <thead><tr><th>节点</th><th>经过轮次</th><th>平均耗时</th><th>P95</th><th>有用</th><th>有误或修正</th><th>问题标注</th></tr></thead>
+          <tbody id="aggregate"></tbody>
+        </table></div>
+      </details>
+    </section>
+    <div class="workspace" id="workspace" hidden>
+      <section class="list">
+        <h2>消息轮次</h2>
+        <div id="rounds"></div>
+      </section>
+      <section id="detail">
+        <div class="row"><h2 id="heading">本轮详情</h2><a id="conversation">查看对话 →</a></div>
+        <div id="dialogue"></div>
+        <div id="feedback" hidden>
+          <span>评价回复</span>
+          <button data-rate="good">有用</button><button data-rate="bad">有误</button><button data-rate="corrected">修正</button>
+          <span id="rating-status" role="status"></span>
+        </div>
+        <p id="correction" hidden></p>
+        <form id="issue">
+          <label>问题节点 <select id="node"></select></label>
+          <input id="note" maxlength="500" aria-label="问题备注" placeholder="可选备注，如晚数识别错误">
+          <button>保存标注</button>
+          <span id="saved" role="status"></span>
+        </form>
+        <div class="row"><h2>节点耗时</h2><strong id="total"></strong></div>
+        <p id="timing"></p>
+        <div id="steps"></div>
+        <p>色条从首条消息入队开始，缩进项已包含在上一级中。空隙为调度和其他未单列的处理时间。</p>
+        <h2>订房条件变化</h2>
+        <div id="changes"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#147d68">
+  <title>住哪 · 酒店实时查价</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script src="{{ url_for('static', filename='prices.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+  <aside class="rail">
+    <a class="brand" href="/" aria-label="住哪首页"><span class="brand-icon">住</span><span>住哪<span class="brand-sub">HOTEL PRICE ASSISTANT</span></span></a>
+    <button id="new-chat" class="new-chat"><span>＋</span> 开始新的查询 <span class="arrow">↗</span></button>
+    <div class="rail-label">工作空间</div>
+    <div class="nav-active"><span>▤</span> 酒店实时查价 <span class="nav-dot"></span></div>
+    <div class="rail-note"><div class="small-icon">✦</div><h3>把查价交给一句话</h3><p>说出酒店、房型和入住日期。<br>补充或修改条件，就能继续查询。</p><span>华住会酒店库</span></div>
+    <div class="rail-footer"><span class="avatar">YF</span><div>YellowFish Agent<small>独立查价工作台</small></div></div>
+  </aside>
+  <div class="workspace">
+    <header><div><span class="breadcrumb">工作空间</span><span class="slash">/</span><strong>酒店实时查价</strong></div><span class="source-badge"><i></i> 华住会 · 官网查价</span></header>
+    <main>
+      <section class="chat-panel" aria-label="酒店查价对话">
+        <div id="thread" class="thread" aria-live="polite" aria-relevant="additions">
+          <div id="welcome" class="welcome">
+            <div class="eyebrow"><span></span> YOUR NEXT STAY, SIMPLIFIED</div>
+            <h1>下一晚，住得明明白白。</h1>
+            <p class="intro">告诉我你想住哪里，<br>可连续提交多条需求，查询结果并排展示。</p>
+            <div class="welcome-demo"><span class="spark">✦</span><div><strong>一句话，就可以开始</strong><p>酒店名称 + 房型 + 入住日期</p></div><span class="demo-arrow">↙</span></div>
+            <div class="examples"><button class="example" data-message="帮我查全季上海虹桥酒店，明天入住，大床房，住一晚"><span>01</span><strong>查一晚的房价</strong><p>全季上海虹桥酒店，明天大床房</p><b>↗</b></button><button class="example" data-message="汉庭上海虹桥，双床房，下周五入住，住两晚"><span>02</span><strong>安排一个周末</strong><p>汉庭上海虹桥，下周五住两晚</p><b>↗</b></button></div>
+            <div class="welcome-hint"><span>◎</span> 酒店名称不确定？输入城市、品牌和附近地标也可以。</div>
+          </div>
+          <div id="board-heading" class="board-heading" hidden><div><strong>查询看板</strong><span id="task-count"></span></div><span id="worker-count">多条查询独立处理</span></div>
+          <div id="task-grid" class="task-grid" aria-label="酒店查询结果看板" hidden></div>
+        </div>
+        <div class="composer-area">
+          <div id="progress" class="progress" role="status" hidden><span class="spinner"></span><span id="progress-text"></span></div>
+          <div id="connection-notice" class="notice" role="status" hidden></div>
+          <div class="editor-context"><span id="editor-target"></span><button id="leave-task" type="button" hidden>改为新查询</button></div>
+          <div id="screenshot-panel" class="screenshot-panel" hidden>
+            <img id="screenshot-image" alt="待识别的酒店截图">
+            <div><strong>截图识别</strong><p id="screenshot-status" role="status"></p><button id="apply-screenshot" type="button" hidden>将识别结果填入条件</button></div>
+            <button id="remove-screenshot" type="button" aria-label="移除截图">×</button>
+          </div>
+          <form id="chat-form" class="composer"><label class="sr-only" for="message">酒店查价需求</label><textarea id="message" maxlength="2000" rows="2" placeholder="输入查价需求，也可 Ctrl+V 粘贴酒店截图" required></textarea><div class="composer-bottom"><div class="composer-tools"><button id="upload-screenshot" type="button">＋ 上传截图</button><span>支持 PNG / JPG / WebP</span></div><button id="send" type="submit" aria-label="发送查询">↑</button></div></form>
+          <input id="screenshot-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+          <p class="disclaimer">实时报价来自华住会官网；价格与库存可能变化，最终以预订页面为准。</p>
+        </div>
+      </section>
+      <aside class="conditions" aria-label="当前查询条件">
+        <div class="condition-heading"><div><span class="eyebrow">STAY DETAILS</span><h2>这次想住哪里</h2></div><span class="outline-icon">⌘</span></div>
+        <p class="condition-intro">用于下一次提交；每条查询单独保存条件。</p>
+        <form id="details-form">
+          <label for="hotel_name">酒店名称 <span>01</span></label><input id="hotel_name" name="hotel_name" placeholder="城市 / 品牌 / 分店名称" maxlength="160" required autocomplete="off">
+          <label for="room_type">房型 <span>02</span></label><input id="room_type" name="room_type" placeholder="例如：高级大床房" maxlength="160" required autocomplete="off">
+          <div class="date-grid"><div><label for="check_in">入住日期 <span>03</span></label><input type="date" id="check_in" name="check_in" required></div><div><label for="check_out">离店日期</label><input type="date" id="check_out" name="check_out"></div></div>
+          <div id="stay-summary" class="stay-summary">未指定离店日期时，默认查询 1 晚。</div>
+          <button id="details-submit" class="details-submit" type="submit">提交查询 <span>↗</span></button>
+        </form>
+        <div class="divider"></div>
+        <div class="steps-title">一次查询，三步完成</div><ol class="steps"><li><span>1</span><div><strong>说出入住需求</strong><p>酒店、房型、入住日期</p></div></li><li><span>2</span><div><strong>匹配目标门店</strong><p>有相近门店时，由你选择确认</p></div></li><li><span>3</span><div><strong>获取官网报价</strong><p>展示房型、来源与查询时间</p></div></li></ol>
+        <div class="tip"><span>i</span><p>目前支持本地酒店库内的华住会门店。没有取得报价时，会如实显示查询状态。</p></div>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,9 @@
+<div class="merge-fields">
+  {% for key, label, unit, low, high in merge_fields %}
+  <label>{{ label }}（{{ unit }}）
+    <input type="number" name="{{ key }}" value="{{ merge_values[key] }}"
+           min="{{ low }}" max="{{ high }}" step="{{ '1' if unit == '条' else 'any' }}" required>
+  </label>
+  {% endfor %}
+</div>
+<p class="merge-help">按最后一条消息的类型重新计时，图片带文字也按图片算。达到时间上限就开始处理。回复发出前仍可合并追问和更正，累计不超过每批条数上限。文字等待设为 0 可关闭合并。</p>

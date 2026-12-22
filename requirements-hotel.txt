@@ -1,0 +1,11 @@
+# 独立查价页依赖，无需 torch / LangGraph / 闲鱼 Cookie
+Flask>=3.0,<4
+openpyxl>=3.0,<4
+loguru>=0.7,<1
+playwright>=1.40,<2
+openai>=1.65,<3
+python-dotenv>=1.0,<2
+# 与自动客服复用的本地截图 OCR
+requests>=2.32,<3
+Pillow>=10
+rapidocr-onnxruntime==1.4.4

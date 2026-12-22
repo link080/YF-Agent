@@ -1,5 +1,7 @@
 # 环境变量文件（包含敏感信息）
 .env
+.env.*
+!.env.example
 # 提示词文件
 *_prompt.txt
 # Python缓存文件
@@ -29,6 +31,24 @@ venv/
 ENV/
 env/
 .venv/
+.venv-hotel/
+.test-tmp/
+.hotel-browsers/
+data/hotel_debug/
+data/hotel_lookup_cache.json*
+data/wx_manager/
+data/debug_*.png
+data/hotel_prices.xlsx
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+
+# 本机微信脚本备份和桌面快捷方式
+wx_timeout_fix/*.ipynb
+wx_timeout_fix/*sha256.txt
+闲鱼客服快捷方式/
+闲鱼客服快捷方式.zip
 
 # 日志文件
 logs/
@@ -60,3 +80,8 @@ dataset/
 models--BAAI--bge-m3/
 models--Qwen2.5-1.5B-Instruct/
 output/
+*.safetensors
+*.bin
+*.ckpt
+*.pt
+*.pth

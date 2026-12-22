@@ -1,7 +1,6 @@
 """日期规则引擎 - 纯 Python 实现, <10ms, 支持所有中文日期格式"""
 import re
 from datetime import datetime, timedelta
-from zhdate import ZhDate
 
 WEEKDAY_MAP = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 MONTH_CHARS = {"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"十一":11,"十二":12}
@@ -18,6 +17,8 @@ def parse_date(text: str, base_date: datetime = None) -> str | None:
     """
     if base_date is None:
         base_date = datetime.now()
+    # 按自然日比较，避免“今天的月日”因当前时刻而被滚动到下一年。
+    base_date = base_date.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
 
     text = text.strip()
     if not text:
@@ -34,10 +35,11 @@ def parse_date(text: str, base_date: datetime = None) -> str | None:
         return (base_date + timedelta(days=3)).strftime("%Y-%m-%d")
 
     # --- 星期/周末 ---
-    m = re.match(r"^(本|这个|下|上|这|今|去)(个?)(周|星期)(周末|周\s*[一二三四五六日天])?$", text)
+    m = re.match(r"^(本|这个|下|上|这|今|去)?(个?)(周|星期)(末|周末|(?:周\s*)?[一二三四五六日天])?$", text)
     if m:
         prefix, _, week_word, day_part = m.groups()
-        if day_part is None:
+        prefix = prefix or "本"
+        if day_part is None or day_part == "末":
             day_part = "周末"
         day_part = day_part.strip().replace(" ", "")
 
@@ -46,7 +48,7 @@ def parse_date(text: str, base_date: datetime = None) -> str | None:
         base_offset = offset_map.get(prefix, 0)
 
         if day_part == "周末":
-            target = (today_dow + 6) % 7  # Saturday
+            target = 5  # Saturday
             days_ahead = target - today_dow + base_offset
             if days_ahead < 0:
                 days_ahead += 7

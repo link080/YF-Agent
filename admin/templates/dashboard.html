@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}对话看板 - 闲鱼客服后台{% endblock %}
+
+{% block content %}
+<div class="dashboard">
+    <div class="toolbar">
+        <h2>对话看板</h2>
+        <a href="/traces" class="btn btn-primary">回复分析</a>
+        <span>今日报价 <b id="stat-quotes">0</b></span>
+        <span>待人工下单 <b id="stat-pending">0</b></span>
+        <span>累计反馈 <b id="stat-feedback">0</b></span>
+        <span id="runtime-summary"></span>
+        <label class="filter">
+            <input type="checkbox" id="only-human"> 仅看待处理
+        </label>
+        <span class="auto-refresh">自动刷新 5s · SSE 实时推送</span>
+    </div>
+
+    {% if config.CHAT_SIMULATION %}
+    <p class="simulation-link"><a href="/simulation">← 返回模拟聊天</a></p>
+    {% endif %}
+    <details class="ocr-preview" id="merge-settings">
+        <summary>消息合并设置 <span id="merge-summary"></span></summary>
+        <form id="merge-form">
+            {% include "merge_fields.html" %}
+            <p class="merge-help">保存到项目 .env，当前服务从下一批起生效。其他已打开的测试或正式服务重启后读取新值。</p>
+            <div class="merge-actions">
+                <button class="btn btn-primary" type="submit">保存设置</button>
+                <span id="merge-result" role="status"></span>
+            </div>
+        </form>
+    </details>
+    <details class="ocr-preview">
+        <summary>订房截图识别测试</summary>
+        <p>仅在本机识别，不写入会话、不发送给客户。支持 8 MB 以内的 JPG、PNG 和 WebP。</p>
+        <input id="ocr-file" type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择截图">
+        <div class="key-info-box" id="ocr-result" role="status"></div>
+    </details>
+    <div class="table-wrap">
+        <table class="conv-table">
+            <thead>
+                <tr>
+                    <th>客户ID</th>
+                    <th>昵称</th>
+                    <th>商品</th>
+                    <th>意图</th>
+                    <th>预订状态</th>
+                    <th>关键信息</th>
+                    <th>告警</th>
+                    <th>模式</th>
+                    <th>最后活跃</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody id="conv-tbody">
+                <tr><td colspan="10" class="empty">加载中...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.PAGE = 'dashboard';
+</script>
+{% endblock %}

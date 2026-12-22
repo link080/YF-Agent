@@ -3,6 +3,8 @@ import json
 import asyncio
 import time
 import os
+import socket
+import threading
 import websockets
 from loguru import logger
 from dotenv import load_dotenv, set_key
@@ -11,12 +13,31 @@ import sys
 import random
 
 
+# 强制 IPv4 解析（部分网络 IPv6 路由不通，会导致 WebSocket/HTTP 连接超时）
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_getaddrinfo(host, *args, **kwargs):
+    # getaddrinfo(host, port, family=0, type=0, proto=0, flags=0)
+    # family 可能作为位置参数(args[1])或关键字参数传入，两种都要处理
+    if 'family' in kwargs:
+        kwargs['family'] = socket.AF_INET
+    elif len(args) >= 2:
+        # args[0]=port, args[1]=family
+        args = (args[0], socket.AF_INET) + args[2:]
+    else:
+        kwargs['family'] = socket.AF_INET
+    return _orig_getaddrinfo(host, *args, **kwargs)
+socket.getaddrinfo = _ipv4_getaddrinfo
+
 
 from utils.xianyu_utils import generate_mid, generate_uuid, trans_cookies, generate_device_id, decrypt
 from xianyu_graph import xianyu_graph
+from customer import checkpoints as cp
+from customer.runtime import Inbox, Sessions, Incoming, image_input, record_batch
+from customer import screenshots, booking
+from admin.escalation import detect_user_request
+import hashlib
+from urllib.parse import parse_qs, urlsplit
 from context_manager import ChatContextManager
-from langgraph.types import Command
-from langgraph.errors import GraphInterrupt
 
 
 class XianyuLive:
@@ -29,9 +50,9 @@ class XianyuLive:
         self.myid = self.cookies['unb']
         self.device_id = generate_device_id(self.myid)
         self.context_manager = ChatContextManager()
-        self._chat_locks: dict[str, asyncio.Lock] = {}
-        self._graph_states: dict[str, dict] = {}  # per chat_id 图生命周期管理
-        
+        self.sessions = Sessions(self.context_manager.db_path)
+        self.inbox = Inbox(self._process_batch)
+        self.ocr_slots = asyncio.Semaphore(1)
         # 心跳相关配置
         self.heartbeat_interval = int(os.getenv("HEARTBEAT_INTERVAL", "15"))  # 心跳间隔，默认15秒
         self.heartbeat_timeout = int(os.getenv("HEARTBEAT_TIMEOUT", "5"))     # 心跳超时，默认5秒
@@ -48,11 +69,6 @@ class XianyuLive:
         self.token_refresh_task = None
         self.connection_restart_flag = False  # 连接重启标志
         
-        # 人工接管相关配置
-        self.manual_mode_conversations = set()  # 存储处于人工接管模式的会话ID
-        self.manual_mode_timeout = int(os.getenv("MANUAL_MODE_TIMEOUT", "3600"))  # 人工接管超时时间，默认1小时
-        self.manual_mode_timestamps = {}  # 记录进入人工模式的时间
-        
         # 消息过期时间配置
         self.message_expire_time = int(os.getenv("MESSAGE_EXPIRE_TIME", "300000"))  # 消息过期时间，默认5分钟
         
@@ -61,6 +77,24 @@ class XianyuLive:
         
         # 模拟人工输入配置
         self.simulate_human_typing = os.getenv("SIMULATE_HUMAN_TYPING", "False").lower() == "true"
+
+        # 管理后台
+        self._start_admin_server()
+
+    def _start_admin_server(self):
+        """在后台线程中启动 Flask 管理后台"""
+        try:
+            from admin.server import create_app, run_admin
+            port = int(os.getenv("ADMIN_PORT", "8080"))
+            host = os.getenv("ADMIN_HOST", "127.0.0.1")
+            app = create_app(live=self, db_path=self.context_manager.db_path)
+            t = threading.Thread(
+                target=run_admin, args=(app, host, port), daemon=True
+            )
+            t.start()
+            logger.info(f"管理后台已启动: http://localhost:{port}")
+        except Exception as e:
+            logger.warning(f"管理后台启动失败（不影响主流程）: {e}")
 
     async def refresh_token(self):
         """刷新token"""
@@ -202,7 +236,7 @@ class XianyuLive:
                 and isinstance(message["1"], dict)  # 确保是字典类型
                 and "10" in message["1"]
                 and isinstance(message["1"]["10"], dict)  # 确保是字典类型
-                and "reminderContent" in message["1"]["10"]
+                and "senderUserId" in message["1"]["10"]
             )
         except Exception:
             return False
@@ -271,73 +305,17 @@ class XianyuLive:
         return message_stripped in self.toggle_keywords
 
     def is_manual_mode(self, chat_id):
-        """检查特定会话是否处于人工接管模式"""
-        if chat_id not in self.manual_mode_conversations:
-            return False
-        
-        # 检查是否超时
-        current_time = time.time()
-        if chat_id in self.manual_mode_timestamps:
-            if current_time - self.manual_mode_timestamps[chat_id] > self.manual_mode_timeout:
-                # 超时，自动退出人工模式
-                self.exit_manual_mode(chat_id)
-                return False
-        
-        return True
+        return self.sessions.manual(chat_id)
 
     def enter_manual_mode(self, chat_id):
-        """进入人工接管模式"""
-        self.manual_mode_conversations.add(chat_id)
-        self.manual_mode_timestamps[chat_id] = time.time()
+        self.sessions.manual(chat_id, True)
 
     def exit_manual_mode(self, chat_id):
-        """退出人工接管模式"""
-        self.manual_mode_conversations.discard(chat_id)
-        if chat_id in self.manual_mode_timestamps:
-            del self.manual_mode_timestamps[chat_id]
+        self.sessions.manual(chat_id, False)
 
     def toggle_manual_mode(self, chat_id):
-        """切换人工接管模式"""
-        if self.is_manual_mode(chat_id):
-            self.exit_manual_mode(chat_id)
-            self._cleanup_graph_state(chat_id)  # 退出人工模式时重置图状态
-            return "auto"
-        else:
-            self.enter_manual_mode(chat_id)
-            self._cleanup_graph_state(chat_id)  # 进入人工模式时清理图状态
-            return "manual"
+        return "manual" if self.sessions.manual(chat_id, not self.is_manual_mode(chat_id)) else "auto"
 
-    def _get_or_create_graph_state(self, chat_id: str) -> tuple:
-        """获取或创建图配置，返回 (config, is_first_message)"""
-        if chat_id not in self._graph_states:
-            thread_id = f"thread_{chat_id}"
-            config = {"configurable": {"thread_id": thread_id}}
-            self._graph_states[chat_id] = {
-                "config": config,
-                "started": False,
-                "last_active": time.time(),
-            }
-            return config, True
-
-        entry = self._graph_states[chat_id]
-        # 超时清理（30分钟）
-        if time.time() - entry["last_active"] > 1800:
-            logger.info(f"会话 {chat_id} 图状态超时，重新创建")
-            del self._graph_states[chat_id]
-            return self._get_or_create_graph_state(chat_id)
-
-        entry["last_active"] = time.time()
-        if not entry["started"]:
-            entry["started"] = True
-            return entry["config"], True
-        return entry["config"], False
-
-    def _cleanup_graph_state(self, chat_id: str):
-        """清理图状态"""
-        if chat_id in self._graph_states:
-            del self._graph_states[chat_id]
-            logger.debug(f"已清理会话 {chat_id} 的图状态")
-    
     def format_price(self, price):
         """
         处理逻辑：标准化价格（分转元）
@@ -391,249 +369,189 @@ class XianyuLive:
 
         return json.dumps(summary, ensure_ascii=False)
 
+    @staticmethod
+    def _decode_sync_entry(entry):
+        raw = entry.get("data", entry) if isinstance(entry, dict) else entry
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        raw = raw.strip()
+        if raw.startswith("{"):
+            return json.loads(raw)
+        try:
+            return json.loads(base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8"))
+        except ValueError:
+            return json.loads(decrypt(raw))
+
     async def handle_message(self, message_data, websocket):
-        """处理所有类型的消息"""
-        try:
-
+        # Transport already acknowledged the envelope. Handle every entry in order.
+        if not self.is_sync_package(message_data):
+            return
+        for entry in message_data["body"]["syncPushPackage"]["data"]:
             try:
-                message = message_data
-                ack = {
-                    "code": 200,
-                    "headers": {
-                        "mid": message["headers"]["mid"] if "mid" in message["headers"] else generate_mid(),
-                        "sid": message["headers"]["sid"] if "sid" in message["headers"] else '',
-                    }
-                }
-                if 'app-key' in message["headers"]:
-                    ack["headers"]["app-key"] = message["headers"]["app-key"]
-                if 'ua' in message["headers"]:
-                    ack["headers"]["ua"] = message["headers"]["ua"]
-                if 'dt' in message["headers"]:
-                    ack["headers"]["dt"] = message["headers"]["dt"]
-                await websocket.send(json.dumps(ack))
-            except Exception as e:
-                pass
+                message = self._decode_sync_entry(entry)
+                if self.is_chat_message(message):
+                    self._accept(message, websocket)
+            except Exception as exc:
+                logger.warning("消息格式异常 {}", type(exc).__name__)
 
-            # 如果不是同步包消息，直接返回
-            if not self.is_sync_package(message_data):
-                return
-
-            # 获取并解密数据
-            sync_data = message_data["body"]["syncPushPackage"]["data"][0]
-            
-            # 检查是否有必要的字段
-            if "data" not in sync_data:
-                logger.debug("同步包中无data字段")
-                return
-
-            # 解密数据
-            try:
-                data = sync_data["data"]
-                try:
-                    data = base64.b64decode(data).decode("utf-8")
-                    data = json.loads(data)
-                    # logger.info(f"无需解密 message: {data}")
-                    return
-                except Exception as e:
-                    # logger.info(f'加密数据: {data}')
-                    decrypted_data = decrypt(data)
-                    message = json.loads(decrypted_data)
-            except Exception as e:
-                logger.error(f"消息解密失败: {e}")
-                return
-
-            try:
-                # 判断是否为订单消息,需要自行编写付款后的逻辑
-                if message['3']['redReminder'] == '等待买家付款':
-                    user_id = message['1'].split('@')[0]
-                    user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'等待买家 {user_url} 付款')
-                    return
-                elif message['3']['redReminder'] == '交易关闭':
-                    user_id = message['1'].split('@')[0]
-                    user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'买家 {user_url} 交易关闭')
-                    return
-                elif message['3']['redReminder'] == '等待卖家发货':
-                    user_id = message['1'].split('@')[0]
-                    user_url = f'https://www.goofish.com/personal?userId={user_id}'
-                    logger.info(f'交易成功 {user_url} 等待卖家发货')
-                    return
-
-            except:
-                pass
-
-            # 判断消息类型
-            if self.is_typing_status(message):
-                logger.debug("用户正在输入")
-                return
-            elif not self.is_chat_message(message):
-                logger.debug("其他非聊天消息")
-                logger.debug(f"原始消息: {message}")
-                return
-
-            # 处理聊天消息
-            create_time = int(message["1"]["5"])
-            send_user_name = message["1"]["10"]["reminderTitle"]
-            send_user_id = message["1"]["10"]["senderUserId"]
-            send_message = message["1"]["10"]["reminderContent"]
-            
-            # 时效性验证（过滤5分钟前消息）
-            if (time.time() * 1000 - create_time) > self.message_expire_time:
-                logger.debug("过期消息丢弃")
-                return
-                
-            # 获取商品ID和会话ID
-            url_info = message["1"]["10"]["reminderUrl"]
-            item_id = url_info.split("itemId=")[1].split("&")[0] if "itemId=" in url_info else None
-            chat_id = message["1"]["2"].split('@')[0]
-            
-            if not item_id:
-                logger.warning("无法获取商品ID")
-                return
-
-            # 检查是否为卖家（自己）发送的控制命令
-            if send_user_id == self.myid:
-                logger.debug("检测到卖家消息，检查是否为控制命令")
-                
-                # 检查切换命令
-                if self.check_toggle_keywords(send_message):
-                    mode = self.toggle_manual_mode(chat_id)
-                    if mode == "manual":
-                        logger.info(f"🔴 已接管会话 {chat_id} (商品: {item_id})")
-                    else:
-                        logger.info(f"🟢 已恢复会话 {chat_id} 的自动回复 (商品: {item_id})")
-                    return
-                
-                # 记录卖家人工回复
-                self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", send_message)
-                logger.info(f"卖家人工回复 (会话: {chat_id}, 商品: {item_id}): {send_message}")
-                return
-            
-            logger.info(f"用户: {send_user_name} (ID: {send_user_id}), 商品: {item_id}, 会话: {chat_id}, 消息: {send_message}")
-
-            # 获取会话锁，同用户串行处理，不同用户并发
-            if chat_id not in self._chat_locks:
-                self._chat_locks[chat_id] = asyncio.Lock()
-            lock = self._chat_locks[chat_id]
-
-            async with lock:
-                await self._process_chat_message(
-                    message, send_user_name, send_user_id,
-                    send_message, item_id, chat_id, websocket
+    def _accept(self, message, websocket):
+        if self.is_system_message(message):
+            return
+        body = message["1"]
+        meta = body["10"]
+        created = int(body["5"])
+        if time.time() * 1000 - created > self.message_expire_time:
+            return
+        chat = body["2"].split("@")[0]
+        sender = str(meta["senderUserId"])
+        text = str(meta.get("reminderContent") or "").strip()
+        image = screenshots.image_attachment(message)
+        if image is not None and (
+            self.is_bracket_system_message(text)
+            or text == "图片消息"
+            or text.startswith(("https://", "//", "{"))
+        ):
+            text = ""
+        elif image is None and (self.is_bracket_system_message(text) or not text):
+            return
+        item = str(
+            meta.get("xyGoodsId")
+            or parse_qs(urlsplit(meta.get("reminderUrl") or "").query).get("itemId", [""])[0]
+        )
+        if not item:
+            with self.sessions.db() as db:
+                row = db.execute(
+                    "SELECT item_id FROM conversation_status WHERE chat_id=?", (chat,)
+                ).fetchone()
+                item = (row and row[0]) or ""
+        identity = (
+            meta.get("pnmId") or meta.get("messageId") or body.get("msgId") or [created, text, image]
+        )
+        digest = hashlib.sha256(
+            json.dumps([chat, sender, identity], ensure_ascii=False).encode()
+        ).hexdigest()
+        if not self.sessions.claim(digest):
+            return
+        if sender == self.myid:
+            if text and self.check_toggle_keywords(text):
+                self.toggle_manual_mode(chat)
+            elif self.is_manual_mode(chat):
+                self.context_manager.add_message_by_chat(
+                    chat, self.myid, item, "assistant", text or "[图片]"
                 )
-
-        except Exception as e:
-            logger.error(f"handle_message 异常: {e}")
-
-    async def _process_chat_message(self, message, send_user_name, send_user_id,
-                                     send_message, item_id, chat_id, websocket):
-        """处理单条聊天消息（在会话锁内执行）"""
-        try:
-            # 如果当前会话处于人工接管模式，不进行自动回复
-            if self.is_manual_mode(chat_id):
-                logger.info(f"🔴 会话 {chat_id} 处于人工接管模式，跳过自动回复")
-                self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
-                return
-            if self.is_bracket_system_message(send_message):
-                logger.info(f"检测到系统消息：'{send_message}'，跳过自动回复")
-                return
-            if self.is_system_message(message):
-                logger.debug("系统消息，跳过处理")
-                return
-
-            # 获取商品信息
-            item_info = self.context_manager.get_item_info(item_id)
-            if not item_info:
-                logger.info(f"从API获取商品信息: {item_id}")
-                api_result = self.xianyu.get_item_info(item_id)
-                if 'data' in api_result and 'itemDO' in api_result['data']:
-                    item_info = api_result['data']['itemDO']
-                    self.context_manager.save_item_info(item_id, item_info)
-                else:
-                    logger.warning(f"获取商品信息失败: {api_result}")
-                    return
-            else:
-                logger.info(f"从数据库获取商品信息: {item_id}")
-
-            item_description = f"当前商品的信息如下：{self.build_item_description(item_info)}"
-
-            # 获取对话上下文
-            context = self.context_manager.get_context_by_chat(chat_id)
-            formatted_context = "\n".join(
-                f"{m['role']}: {m['content']}"
-                for m in context if m["role"] in ("user", "assistant")
+            return
+        self.inbox.push(
+            Incoming(
+                chat,
+                sender,
+                meta.get("reminderTitle", ""),
+                item,
+                text,
+                image,
+                websocket,
+                bool(detect_user_request(text) or booking.cancelled(text)),
             )
+        )
 
-            # 获取图配置（per chat_id 持久化）
-            graph_config, is_first = self._get_or_create_graph_state(chat_id)
+    async def _process_batch(self, batch):
+        with cp.turn(self.sessions, batch, "正式") as trace, booking.quote_scope():
+            await self._process_turn(batch, trace)
 
-            # 首次使用时预启动图，建立 interrupt 状态
-            if is_first:
-                try:
-                    await xianyu_graph.ainvoke({}, config=graph_config)
-                except GraphInterrupt:
-                    logger.debug(f"会话 {chat_id} 图 interrupt 状态已就绪")
+    async def _process_turn(self, batch, trace):
+        msg = batch[-1]
+        chat = msg.chat
+        with cp.step("加载会话") as detail:
+            manual = self.is_manual_mode(chat)
+            revision, floor, saved = self.sessions.begin(msg)
+            history = self.context_manager.get_context_by_chat(chat, after_id=floor)
+            record_batch(self.context_manager, batch)
+            trace.data["before"] = cp.fields(saved.get("screenshot") or saved.get("key_info"))
+            detail["历史条数"] = len(history)
+        if manual or not self.sessions.valid(chat, revision):
+            trace.outcome = "人工处理中" if manual else "状态已更新"
+            return
 
-            resume_payload = {
-                "user_msg": send_message,
-                "item_desc": item_description,
-                "context": context,
-                "formatted_context": formatted_context,
-            }
+        async def process(text):
+            image = await image_input(batch, text, screenshots.recognize, self.ocr_slots)
+            desc = ""
+            if (msg.item and not image["has_image"] and saved.get("booking_status") != "review_image"
+                    and not booking.guard({**saved, "user_msg": text})):
+                with cp.step("商品信息") as detail:
+                    info = self.context_manager.get_item_info(msg.item)
+                    detail["来源"] = "本地缓存" if info else "平台接口"
+                    if not info:
+                        try:
+                            data = await asyncio.wait_for(
+                                asyncio.to_thread(self.xianyu.get_item_info, msg.item), 12
+                            )
+                            info = data.get("data", {}).get("itemDO")
+                            if info:
+                                self.context_manager.save_item_info(msg.item, info)
+                        except Exception as exc:
+                            detail["失败"] = type(exc).__name__
+                            logger.warning("商品信息暂不可用 {}", type(exc).__name__)
+                    if info:
+                        desc = self.build_item_description(info)
+            if not self.sessions.valid(chat, revision):
+                return None
+            payload = dict(
+                saved,
+                user_msg=text, message_count=len(batch),
+                item_desc=desc,
+                context=history,
+                **image,
+                formatted_context="\n".join(
+                    f"{m['role']}: {m['content']}" for m in history if m["role"] in ("user", "assistant")
+                ),
+            )
+            # A price lookup may end in a silent handoff. Never send progress to buyers.
+            return await xianyu_graph.ainvoke(payload)
 
-            bot_reply = None
-            detected_intent = "常规咨询"
-
+        async def generate(text):
             try:
-                result = await asyncio.wait_for(
-                    xianyu_graph.ainvoke(
-                        Command(resume=resume_payload),
-                        config=graph_config,
-                    ),
-                    timeout=120,
-                )
-                bot_reply = result.get("response", "-")
-                detected_intent = result.get("intent", "常规咨询")
-            except GraphInterrupt:
-                # 图 interrupt 后，从 checkpoint 读取响应
-                snapshot = xianyu_graph.get_state(graph_config)
-                bot_reply = snapshot.values.get("response", "-")
-                detected_intent = snapshot.values.get("intent", "常规咨询")
-            except asyncio.TimeoutError:
-                logger.error("图执行超时（120秒）")
-                bot_reply = "抱歉，处理超时，请稍后再试"
-                detected_intent = "error"
-            except Exception as e:
-                logger.error(f"图执行异常: {e}")
-                bot_reply = "抱歉，系统出现错误"
-                detected_intent = "error"
-
-            if bot_reply == "-":
-                logger.info(f"[无需回复] 用户 {send_user_name} 的消息被识别为无需回复类型")
+                result = await asyncio.wait_for(process(text), 120)
+            except Exception as exc:
+                logger.error("客服任务失败 {}", type(exc).__name__)
+                result = booking.handoff(saved, "tool_failure", "客服处理异常或超时")
+            if not result:
                 return
+            reply = result.get("response", "-")
+            if self.simulate_human_typing and reply != "-" and not result.get("handoff"):
+                with cp.step("模拟输入延迟") as detail:
+                    await asyncio.sleep(min(random.uniform(0, 1) + len(reply) * random.uniform(0.1, 0.3), 10))
+            return result
 
-            self.context_manager.add_message_by_chat(chat_id, send_user_id, item_id, "user", send_message)
-
-            if detected_intent == "议价砍价":
-                self.context_manager.increment_bargain_count_by_chat(chat_id)
-                bargain_count = self.context_manager.get_bargain_count_by_chat(chat_id)
-                logger.info(f"用户 {send_user_name} 对商品 {item_id} 的议价次数: {bargain_count}")
-
-            self.context_manager.add_message_by_chat(chat_id, self.myid, item_id, "assistant", bot_reply)
-            logger.info(f"机器人回复: {bot_reply}")
-
-            if self.simulate_human_typing:
-                base_delay = random.uniform(0, 1)
-                typing_delay = len(bot_reply) * random.uniform(0.1, 0.3)
-                total_delay = min(base_delay + typing_delay, 10.0)
-                logger.info(f"模拟人工输入，延迟发送 {total_delay:.2f} 秒...")
-                await asyncio.sleep(total_delay)
-
-            await self.send_msg(websocket, chat_id, send_user_id, bot_reply)
-
-        except Exception as e:
-            logger.error(f"处理消息时发生错误: {str(e)}")
+        result = await self.inbox.resolve(
+            batch, self.context_manager, trace, generate, lambda: self.sessions.valid(chat, revision)
+        )
+        if not result:
+            return
+        reply = result.get("response", "-")
+        needs_quote = result.get("booking_status") in ("quoted", "awaiting_final", "pending_manual")
+        if (needs_quote and not booking.valid(result)) or (
+            result.get("reply_task") == "room_prices" and not booking.valid_prices(result)
+        ):
+            if result.get("handoff"):
+                result = booking.handoff(result, "tool_failure", "交接时报价已过期，请重新核价")
+            else:
+                reply = "报价已过期，请回复“重新查价”核实价格。"
+                result = {**result, **booking.reset(), "response": reply}
+        if not self.sessions.commit(chat, revision, result):
+            return
+        if result.get("handoff") or reply == "-" or not self.sessions.valid(chat, revision + 1):
+            return
+        try:
+            with cp.step("发送回复"):
+                await self.send_msg(msg.ws, chat, msg.sender, reply)
+        except Exception:
+            self.sessions.commit(
+                chat, revision + 1, booking.handoff(result, "tool_failure", "回复发送失败，请人工核实")
+            )
+            raise
+        with cp.step("记录回复"):
+            cp.sent(self.context_manager.add_message_by_chat(chat, self.myid, msg.item, "assistant", reply))
 
     async def send_heartbeat(self, ws):
         """发送心跳包并等待响应"""
@@ -691,6 +609,15 @@ class XianyuLive:
         return False
 
     async def main(self):
+        cleanup = asyncio.create_task(self.sessions.sweep(self.inbox))
+        try:
+            await self._listen()
+        finally:
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+            await asyncio.gather(*self.inbox.tasks, return_exceptions=True)
+
+    async def _listen(self):
         while True:
             try:
                 # 重置连接重启标志
@@ -751,19 +678,21 @@ class XianyuLive:
                                 await websocket.send(json.dumps(ack))
                             
                             # 处理其他消息（并发处理，不阻塞主循环）
-                            asyncio.create_task(self.handle_message(message_data, websocket))
+                            await self.handle_message(message_data, websocket)
                                 
                         except json.JSONDecodeError:
                             logger.error("消息解析失败")
                         except Exception as e:
                             logger.error(f"处理消息时发生错误: {str(e)}")
-                            logger.debug(f"原始消息: {message}")
+
 
             except websockets.exceptions.ConnectionClosed:
                 logger.warning("WebSocket连接已关闭")
-                
+
             except Exception as e:
-                logger.error(f"连接发生错误: {e}")
+                logger.error(f"连接发生错误: {e!r}")
+                import traceback
+                logger.debug(traceback.format_exc())
                 
             finally:
                 # 清理任务
@@ -797,6 +726,8 @@ def check_and_complete_env():
         "API_KEY": "默认使用通义千问,apikey通过百炼模型平台获取",
         "COOKIES_STR": "your_cookies_here"
     }
+    if os.getenv("CHAT_LOCAL_QWEN") == "1":
+        critical_vars.pop("API_KEY")
     
     env_path = ".env"
     updated = False
@@ -817,7 +748,7 @@ def check_and_complete_env():
                     try:
                         # 如果没有.env文件，先创建
                         if not os.path.exists(env_path):
-                            with open(env_path, 'w', encoding='utf-8') as f:
+                            with open(env_path, 'w', encoding='utf-8'):
                                 pass # Create empty file
                         
                         set_key(env_path, key, val)
@@ -854,6 +785,9 @@ if __name__ == '__main__':
     
     # 交互式检查并补全配置
     check_and_complete_env()
+    if os.getenv("CHAT_LOCAL_QWEN") == "1":
+        from customer import local_qwen
+        local_qwen.engine()
     
     cookies_str = os.getenv("COOKIES_STR")
     xianyuLive = XianyuLive(cookies_str)

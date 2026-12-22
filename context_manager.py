@@ -87,7 +87,67 @@ class ChatContextManager:
             last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         ''')
-        
+
+        # ── 管理后台相关表 ──────────────────────────────
+
+        # 对话状态追踪表（镜像 graph state 关键字段）
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS conversation_status (
+            chat_id        TEXT PRIMARY KEY,
+            user_id        TEXT,
+            user_name      TEXT,
+            item_id        TEXT,
+            intent         TEXT,
+            confidence     REAL,
+            booking_status TEXT DEFAULT 'active',
+            key_info       TEXT,
+            bargain_count  INTEGER DEFAULT 0,
+            needs_human    INTEGER DEFAULT 0,
+            alert_reason   TEXT,
+            alert_type     TEXT,
+            is_manual      INTEGER DEFAULT 0,
+            last_active    REAL,
+            summary        TEXT,
+            created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+
+        # 兼容旧库：补充 user_name 字段
+        cursor.execute("PRAGMA table_info(conversation_status)")
+        cs_cols = [c[1] for c in cursor.fetchall()]
+        if 'user_name' not in cs_cols:
+            cursor.execute('ALTER TABLE conversation_status ADD COLUMN user_name TEXT')
+            logger.info("已为conversation_status表添加user_name字段")
+
+        # 告警记录表
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS alerts (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id     TEXT NOT NULL,
+            alert_type  TEXT NOT NULL,
+            reason      TEXT,
+            detail      TEXT,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+            resolved_at DATETIME,
+            resolved_by TEXT
+        )
+        ''')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_alerts_chat ON alerts (chat_id)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_alerts_unresolved ON alerts (resolved_at)')
+
+        # 管理员操作审计
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS admin_actions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id     TEXT,
+            action      TEXT,
+            operator    TEXT,
+            detail      TEXT,
+            created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        ''')
+
         conn.commit()
         conn.close()
         logger.info(f"聊天历史数据库初始化完成: {self.db_path}")
@@ -179,7 +239,7 @@ class ChatContextManager:
             return text
         return text.encode('utf-8', errors='ignore').decode('utf-8', errors='ignore')
 
-    def add_message_by_chat(self, chat_id, user_id, item_id, role, content):
+    def add_message_by_chat(self, chat_id, user_id, item_id, role, content, *, received_at=None):
         """
         基于会话ID添加新消息到对话历史
         
@@ -197,35 +257,18 @@ class ChatContextManager:
             content = self._clean_content(content)
             cursor.execute(
                 "INSERT INTO messages (user_id, item_id, role, content, timestamp, chat_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (user_id, item_id, role, content, datetime.now().isoformat(), chat_id)
+                (user_id, item_id, role, content, received_at or datetime.now().isoformat(), chat_id)
             )
-            
-            # 检查是否需要清理旧消息（基于chat_id）
-            cursor.execute(
-                """
-                SELECT id FROM messages 
-                WHERE chat_id = ? 
-                ORDER BY timestamp DESC 
-                LIMIT ?, 1
-                """, 
-                (chat_id, self.max_history)
-            )
-            
-            oldest_to_keep = cursor.fetchone()
-            if oldest_to_keep:
-                cursor.execute(
-                    "DELETE FROM messages WHERE chat_id = ? AND id < ?",
-                    (chat_id, oldest_to_keep[0])
-                )
             
             conn.commit()
+            return cursor.lastrowid
         except Exception as e:
             logger.error(f"添加消息到数据库时出错: {e}")
             conn.rollback()
         finally:
             conn.close()
 
-    def get_context_by_chat(self, chat_id):
+    def get_context_by_chat(self, chat_id, after_id=0):
         """
         基于会话ID获取对话历史
         
@@ -242,14 +285,14 @@ class ChatContextManager:
             cursor.execute(
                 """
                 SELECT role, content FROM messages 
-                WHERE chat_id = ? 
-                ORDER BY timestamp ASC
+                WHERE chat_id = ? AND id > ?
+                ORDER BY id DESC
                 LIMIT ?
                 """, 
-                (chat_id, self.max_history)
+                (chat_id, after_id, self.max_history)
             )
             
-            messages = [{"role": role, "content": content} for role, content in cursor.fetchall()]
+            messages = [{"role": role, "content": content} for role, content in reversed(cursor.fetchall())]
             
             # 获取议价次数并添加到上下文中
             bargain_count = self.get_bargain_count_by_chat(chat_id)
@@ -322,4 +365,4 @@ class ChatContextManager:
             logger.error(f"获取议价次数时出错: {e}")
             return 0
         finally:
-            conn.close() 
+            conn.close()

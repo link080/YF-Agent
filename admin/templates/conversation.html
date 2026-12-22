@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}对话详情 - {{ chat_id }}{% endblock %}
+
+{% block content %}
+<div class="conv-detail" data-chat-id="{{ chat_id }}">
+    <div class="detail-header">
+        <a href="/dashboard" class="back">← 返回看板</a>
+        <h2>对话 <span class="chat-id">{{ chat_id }}</span> <span class="user-name" id="d-user-name"></span></h2>
+        <div class="header-actions">
+            <a class="btn btn-primary" href="{{ url_for('trace_page', chat=chat_id) }}">回复分析</a>
+            <span class="badge" id="d-booking-status">-</span>
+            <span class="badge manual-badge" id="d-manual" style="display:none">人工接管中</span>
+            <a id="d-xianyu-link" class="btn btn-primary" target="_blank" rel="noopener">
+                {{ '返回模拟聊天' if config.CHAT_SIMULATION else '🚀 前往闲鱼对话' }}
+            </a>
+            <button id="d-takeover" class="btn btn-warn">✋ 人工接管</button>
+            <button id="d-release" class="btn btn-ok" style="display:none">🤖 恢复自动</button>
+            <button id="d-clear-alert" class="btn">✓ 标记已处理</button>
+            <button id="d-delete" class="btn" style="background:#e74c3c;color:#fff;">🗑 删除</button>
+        </div>
+    </div>
+
+    <div id="d-alert" role="status" hidden></div>
+    <div class="detail-grid">
+        <section class="panel summary-panel">
+            <div class="panel-head">
+                <h3>📋 对话概括</h3>
+                <button id="d-refresh-summary" class="btn btn-sm">刷新概括</button>
+            </div>
+            <div class="panel-body" id="d-summary">
+                <span class="muted">暂无概括</span>
+            </div>
+            <div class="key-info-box" id="d-key-info"></div>
+            <div class="key-info-box" id="d-screenshot" hidden></div>
+            <div class="panel-head"><h3>最近十次报价</h3></div>
+            <div id="d-quotes" class="panel-body"></div>
+        </section>
+
+        <section class="panel history-panel">
+            <div class="panel-head">
+                <h3>💬 完整对话记录</h3>
+                <span class="muted" id="d-msg-count">0 条</span>
+            </div>
+            <div class="panel-body" id="d-history">
+                <span class="muted">加载中...</span>
+            </div>
+        </section>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.PAGE = 'conversation';
+window.CHAT_ID = {{ chat_id|tojson }};
+</script>
+{% endblock %}

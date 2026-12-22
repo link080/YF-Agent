@@ -1,18 +1,30 @@
 """
-终端多轮对话测试脚本（LangGraph 持久化版本）
-支持 interrupt/resume 模式的连续对话
+网页与终端多轮对话测试
+使用与客服相同的单轮图与 SQLite 快照
 """
+
 import os
 import sys
-import json
+import io
 import asyncio
+import logging
+import re
+import tempfile
+import threading
+import webbrowser
+from collections import deque
+from datetime import datetime
+from uuid import uuid4
+from pathlib import Path
 from dotenv import load_dotenv
 from loguru import logger
 
 from xianyu_graph import xianyu_graph
+from admin.escalation import detect_user_request
+from customer import checkpoints as cp
+from customer.runtime import Inbox, Sessions, Incoming, image_input, record_batch
+from customer import booking, screenshots, local_qwen
 from context_manager import ChatContextManager
-from langgraph.types import Command
-from langgraph.errors import GraphInterrupt
 
 
 def setup_logger(level: str = "DEBUG"):
@@ -31,28 +43,8 @@ def load_config():
         load_dotenv()
         logger.info("已加载 .env 配置")
 
-    required = ["API_KEY", "MODEL_BASE_URL", "MODEL_NAME"]
-    for key in required:
-        val = os.getenv(key)
-        if not val:
-            logger.error(f"缺少必要配置: {key}")
-            sys.exit(1)
-    logger.info(f"模型: {os.getenv('MODEL_NAME')} @ {os.getenv('MODEL_BASE_URL')}")
-
-
-def build_item_description() -> str:
-    """构建测试用商品信息描述"""
-    return "当前商品的信息如下：" + json.dumps({
-        "title": "全季酒店上海虹桥火车站店",
-        "desc": "华住会旗下全季品牌酒店，位于上海虹桥火车站附近，交通便利",
-        "price_range": "¥300-500",
-        "total_stock": 50,
-        "sku_details": [
-            {"spec": "大床房", "price": 350, "stock": 20},
-            {"spec": "双床房", "price": 400, "stock": 15},
-            {"spec": "豪华套房", "price": 500, "stock": 5},
-        ]
-    }, ensure_ascii=False)
+    if not local_qwen.enabled() and not os.getenv("API_KEY"):
+        logger.warning("未配置 API_KEY，仍可使用看板的本地截图预览")
 
 
 def print_banner():
@@ -60,139 +52,311 @@ def print_banner():
     print("=" * 60)
     print("  闲鱼智能客服 Agent - 终端对话测试 (LangGraph 持久化)")
     print("=" * 60)
-    print("输入消息直接对话 | /reset 重置 | /quit 退出")
+    print("测试模式不连接闲鱼。对话可能调用在线模型和真实查价。")
+    print("双击桌面的模拟测试快捷方式，可在浏览器直接聊天。")
+    print("终端可拖入文件，或输入 /paste 加空格和文字发送剪贴板截图。")
+    print("终端直接按 Ctrl+V 只能输入文本。/reset 重置对话 | /quit 退出")
     print("-" * 60)
 
 
-async def run_chat():
-    """异步对话主循环（interrupt/resume 模式）"""
-    setup_logger("DEBUG")
+def split_input(line):
+    raw = line.removeprefix("/image ").strip()
+    match = re.fullmatch(r"""["']?(.+?\.(?:png|jpe?g|webp))(?:["']\s*|\s+|$)(.*)""", raw, re.I)
+    if match:
+        return Path(match[1]), match[2] or ""
+    return None, line
+
+
+def read_screenshot(path):
+    if isinstance(path, bytes):
+        return screenshots.read_image(path)
+    with Path(path).open("rb") as file:
+        return screenshots.read_image(file.read(screenshots.MAX_BYTES + 1))
+
+
+def clipboard_image():
+    """Read only on an explicit /paste request. Ignore clipboard text and file lists."""
+    from PIL import Image, ImageGrab
+
+    image = ImageGrab.grabclipboard()
+    if not isinstance(image, Image.Image):
+        raise ValueError("剪贴板中没有截图，请重新截图或拖入图片文件。")
+    with image, io.BytesIO() as buf:
+        if image.width * image.height > 16_000_000:
+            raise ValueError("截图过大，请裁剪后再试。")
+        image.save(buf, format="PNG")
+        if buf.tell() > screenshots.MAX_BYTES:
+            raise ValueError("截图超过 8 MiB，请裁剪后再试。")
+        return buf.getvalue()
+
+
+def submit(inbox, msg, text, image):
+    inbox.push(Incoming(
+        msg.chat, msg.sender, msg.name, msg.item, text, image, None,
+        detect_user_request(text) or booking.cancelled(text),
+    ))
+    if image is not None:
+        print("\n[已接收图片] 正在等待合并消息…")
+
+
+async def run_chat(folder, open_browser=False):
+    """异步对话主循环"""
+    setup_logger("INFO")
     load_config()
+    if local_qwen.enabled():
+        logger.info("正在加载本地 Qwen。模型推理不使用云端，查价仍可能联网。")
+        await local_qwen.preload()
 
-    # 清空历史对话数据库
-    db_path = "data/test_chat_history.db"
-    if os.path.exists(db_path):
-        os.remove(db_path)
-        logger.info(f"已清空历史对话: {db_path}")
-
-    context_manager = ChatContextManager(
-        max_history=100,
-        db_path=db_path
-    )
+    db_path = os.path.join(folder, "test_chat_history.db")
+    os.environ["HOTEL_RESULT_DIR"] = folder
+    context_manager = ChatContextManager(max_history=100, db_path=db_path)
 
     chat_id = "test_chat_001"
     user_id = "test_user_001"
     item_id = "test_item_001"
-    item_desc = build_item_description()
+    sessions = Sessions(db_path)
+    msg = Incoming(chat_id, user_id, "测试客户", item_id, "", None, None)
+    from admin.server import create_app
+    from werkzeug.serving import make_server
 
-    # 图线程配置
-    thread_id = f"thread_{chat_id}"
-    graph_config = {"configurable": {"thread_id": thread_id}}
-
-    # 预启动图，建立 interrupt 状态（首次 ainvoke 会停在 wait_for_input）
+    if "--cli" in sys.argv:
+        await conversation(make_inbox(context_manager, sessions, msg), sessions, msg)
+        return
+    simulation = BrowserChat(context_manager, sessions)
+    admin_app = create_app(live=None, db_path=db_path, simulation=simulation)
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    port = int(os.getenv("CHAT_TEST_PORT", "8083"))
+    server = make_server("127.0.0.1", port, admin_app, threaded=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/simulation"
+    print(f"模拟聊天 {url}\n请在网页里聊天。关闭本窗口即可停止测试服务。")
+    if open_browser:
+        webbrowser.open(url)
     try:
-        await xianyu_graph.ainvoke({}, config=graph_config)
-    except GraphInterrupt:
-        logger.info("图已初始化，interrupt 状态就绪")
+        await asyncio.Event().wait()
+    finally:
+        server.shutdown()
+        server.server_close()
+        await simulation.stop()
 
+
+class BrowserChat:
+    """Keep browser events on the Inbox loop. Images never enter the event history."""
+
+    def __init__(self, history, sessions):
+        self.history = history
+        self.sessions = sessions
+        self.loop = asyncio.get_running_loop()
+        self.lock = asyncio.Lock()
+        self._new_chat()
+
+    def _new_chat(self):
+        self.chat = "test_" + uuid4().hex[:12]
+        self.msg = Incoming(self.chat, "test_user_001", "模拟买家", "test_item_001", "", None, None)
+        self.events = deque(maxlen=200)
+        self.sequence = 0
+        self.details = {}
+        self.phase = ""
+        self.inbox = make_inbox(self.history, self.sessions, self.msg, self)
+
+    def append(self, role, text, image=False):
+        self.sequence += 1
+        self.events.append(dict(id=self.sequence, role=role, text=text, image=image,
+                                time=datetime.now().strftime("%H:%M")))
+
+    def snapshot(self):
+        busy = bool(self.inbox.queues)
+        settings = self.inbox.settings
+        return dict(chat=self.chat, messages=list(self.events), details=dict(self.details),
+                    window=settings.wait(False), image_window=settings.wait(True),
+                    max_seconds=settings.max_seconds, max_messages=settings.max_messages,
+                    phase=(self.phase or "合并消息中") if busy and not self.details.get("handoff") else "")
+
+    async def stop(self):
+        tasks = list(self.inbox.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _dispatch(self, action, **kwargs):
+        async with self.lock:
+            return await self._handle(action, **kwargs)
+
+    async def _handle(self, action, text="", image=None, chat=None):
+        if action in ("takeover", "release"):
+            manual = action == "takeover"
+            self.sessions.manual(chat, manual)
+            if chat == self.chat:
+                self.phase = ""
+                if manual:
+                    self.details.update(stage="manual", handoff="客服主动接管", source="silent")
+                else:
+                    self.details = {}
+            return
+        if chat and chat != self.chat:
+            raise ValueError("会话已更新，请刷新页面后重试。")
+        if action == "new":
+            await self.stop()
+            self._new_chat()
+        elif action == "send":
+            submit(self.inbox, self.msg, text, image)
+            self.append("user", text, image is not None)
+        return self.snapshot()
+
+    def dispatch(self, action, **kwargs):
+        """Only called from Werkzeug request threads."""
+        future = asyncio.run_coroutine_threadsafe(self._dispatch(action, **kwargs), self.loop)
+        try:
+            return future.result(timeout=5)
+        except TimeoutError:
+            future.cancel()
+            raise ValueError("测试服务忙，请刷新页面查看消息是否送达。") from None
+
+    def __call__(self, text, image, **kwargs):
+        return self.dispatch("send", text=text, image=image, **kwargs)
+
+
+def make_inbox(context_manager, sessions, msg, browser=None):
+    chat_id, item_id = msg.chat, msg.item
+    slots = asyncio.Semaphore(1)
+
+    async def process(batch, trace):
+        with cp.step("加载会话") as detail:
+            manual = sessions.manual(chat_id)
+            revision, floor, saved = sessions.begin(batch[-1])
+            context = context_manager.get_context_by_chat(chat_id, after_id=floor)
+            record_batch(context_manager, batch)
+            trace.data["before"] = cp.fields(saved.get("screenshot") or saved.get("key_info"))
+            detail["历史条数"] = len(context)
+        if manual:
+            trace.outcome = "人工处理中"
+            return
+
+        async def generate(text):
+            if browser:
+                browser.phase = "正在识别截图" if any(m.image is not None for m in batch) else "正在输入"
+            image = await image_input(batch, text, read_screenshot, slots)
+            payload = dict(
+                saved, **image, user_msg=text, message_count=len(batch), item_desc="", context=context,
+                formatted_context="\n".join(
+                    f"{m['role']}: {m['content']}" for m in context if m["role"] in ("user", "assistant")
+                ),
+            )
+            if browser:
+                browser.phase = "正在输入"
+                if image["has_image"]:
+                    browser.details["ocr"] = image["image_fields"]
+            elif image["has_image"]:
+                print("[图片识别] " + (booking.describe(image["image_fields"]) or "未识别出订房条件"))
+            if (
+                not image["has_image"] and not saved.get("screenshot")
+                and not (saved.get("key_info") or {}).get("hotel_name")
+                and re.match(r"^(?:请问|帮我查下)?(?:这家|这个酒店|这间酒店|图中|图上|截图里)", text)
+                and not booking.guard(payload)
+            ):
+                with cp.step("流程判断", 结果="缺少截图或酒店全名") as detail:
+                    result = booking.reset("collecting", response="我还没收到这家酒店的截图或全名，请发一下。")
+            else:
+                async def notify_wait(_):
+                    if browser:
+                        browser.phase = "正在查价"
+
+                try:
+                    result = await asyncio.wait_for(xianyu_graph.ainvoke(
+                        payload, config={"configurable": {"notify_wait": notify_wait}}
+                    ), timeout=120)
+                except Exception as exc:
+                    logger.error("模拟客服处理失败 {}", type(exc).__name__)
+                    result = booking.handoff(saved, "tool_failure", "客服处理异常或超时")
+            return result
+
+        result = await inbox.resolve(
+            batch, context_manager, trace, generate, lambda: sessions.valid(chat_id, revision)
+        )
+        if not result:
+            return
+        if not sessions.commit(chat_id, revision, result):
+            return
+        handoff = result.get("handoff")
+        bot_reply = "-" if handoff else result.get("response", "-")
+        if browser:
+            browser.details.update(
+                fields=result.get("screenshot") or result.get("key_info") or {},
+                stage=result.get("booking_status"), intent=result.get("intent"),
+                source="silent" if handoff else result.get("reply_source"),
+                handoff=handoff[1] if handoff else None, task=result.get("reply_task"), batch=len(batch),
+            )
+        if bot_reply != "-":
+            if not browser and result.get("reply_task"):
+                print("[回复措辞] " + {"local":"本地 Qwen", "model":"模型生成", "direct":"直接回复"}.get(result.get("reply_source"), "备用文案"))
+            with cp.step("记录模拟回复"):
+                cp.sent(context_manager.add_message_by_chat(chat_id, "seller", item_id, "assistant", bot_reply))
+            if browser:
+                browser.append("assistant", bot_reply)
+            else:
+                print(f"\n客服: {bot_reply}")
+
+    async def respond(batch):
+        start = asyncio.get_running_loop().time()
+        was_manual = browser and browser.details.get("handoff")
+        try:
+            with cp.turn(sessions, batch, "模拟") as trace, booking.quote_scope():
+                await process(batch, trace)
+        except Exception:
+            if browser:
+                browser.append("notice", "这一轮处理失败，请检查模型配置或稍后再试。")
+            raise
+        finally:
+            if browser and not (was_manual and browser.details.get("handoff")):
+                browser.phase = ""
+                browser.details["elapsed"] = round(asyncio.get_running_loop().time() - start, 2)
+
+    inbox = Inbox(respond)
+    return inbox
+
+
+async def conversation(inbox, sessions, msg):
     print_banner()
-    logger.info(f"会话已创建: {chat_id}")
-    print()
-
-    loop = asyncio.get_event_loop()
-
+    loop = asyncio.get_running_loop()
+    settings = inbox.settings
+    print(f"文字后等 {settings.wait(False):g} 秒，图片后等 {settings.wait(True):g} 秒，"
+          f"每批最多 {settings.max_seconds:g} 秒或 {settings.max_messages} 条。图片路径后可加空格和文字。")
     while True:
         try:
-            user_msg = await loop.run_in_executor(None, lambda: input("你: ").strip())
+            line = await loop.run_in_executor(None, lambda: input("你: ").strip())
         except (EOFError, KeyboardInterrupt):
-            print("\n再见!")
-            break
-
-        if not user_msg:
+            line = "/quit"
+        if not line:
             continue
-
-        if user_msg.lower() in ("/quit", "/exit"):
-            print("退出测试")
-            break
-
-        if user_msg == "/reset":
-            context_manager = ChatContextManager(
-                max_history=100,
-                db_path="data/test_chat_history.db"
-            )
-            logger.info(f"对话已重置: {chat_id}")
-            print("[系统] 对话已重置，上下文已清空\n")
+        if line.lower() in ("/quit", "/exit", "/reset"):
+            await asyncio.gather(*inbox.tasks)
+            if line.lower() != "/reset":
+                break
+            sessions.manual(msg.chat, False)
+            print("[系统] 已清空当前业务上下文")
             continue
-
-        # 构建恢复载荷
-        context = context_manager.get_context_by_chat(chat_id)
-        formatted_context = "\n".join(
-            f"{m['role']}: {m['content']}"
-            for m in context if m["role"] in ("user", "assistant")
-        )
-
-        resume_payload = {
-            "user_msg": user_msg,
-            "item_desc": item_desc,
-            "context": context,
-            "formatted_context": formatted_context,
-        }
-
-        # 通过 interrupt/resume 模式生成回复
-        try:
-            logger.info(f"发送消息: {user_msg}")
-            result = await asyncio.wait_for(
-                xianyu_graph.ainvoke(
-                    Command(resume=resume_payload),
-                    config=graph_config,
-                ),
-                timeout=120,
-            )
-            bot_reply = result.get("response", "-")
-            detected_intent = result.get("intent", "常规咨询")
-            # confidence = result.get("confidence", 0)
-            # logger.info(f"意图: {detected_intent}" + (f" (置信度: {confidence:.2f})" if confidence else ""))
-        except GraphInterrupt:
-            # 图 interrupt 后，从 checkpoint 读取响应
-            snapshot = xianyu_graph.get_state(graph_config)
-            bot_reply = snapshot.values.get("response", "-")
-            detected_intent = snapshot.values.get("intent", "常规咨询")
-            logger.info(f"意图: {detected_intent} (interrupt)")
-        except asyncio.TimeoutError:
-            logger.error("回复超时（120秒）")
-            bot_reply = "抱歉，处理超时，请稍后再试"
-            detected_intent = "error"
-        except Exception as e:
-            logger.error(f"生成回复失败: {e}")
-            import traceback
-            traceback.print_exc()
-            bot_reply = f"抱歉，系统出现错误: {e}"
-            detected_intent = "error"
-
-        if bot_reply == "-":
-            logger.info("消息被识别为无需回复类型")
-            print("[系统] 无需回复\n")
+        if line == "/paste" or line.startswith("/paste "):
+            try:
+                image = await asyncio.to_thread(clipboard_image)
+            except (ValueError, OSError) as exc:
+                print(f"未发送。{exc}")
+                continue
+            submit(inbox, msg, line[6:].strip(), image)
             continue
-
-        # 保存消息到上下文
-        context_manager.add_message_by_chat(chat_id, user_id, item_id, "user", user_msg)
-        context_manager.add_message_by_chat(chat_id, "seller", item_id, "assistant", bot_reply)
-
-        if detected_intent == "议价砍价":
-            context_manager.increment_bargain_count_by_chat(chat_id)
-
-        a = xianyu_graph.get_state(graph_config)
-        b = a.values.get("booking_status", "-")
-        c = a.values.get("key_info", {})
-        logger.info(f"状态: {b}")
-        logger.info(f"关键信息: {c}")
-        print(f"\n客服: {bot_reply}\n")
-        
+        path, text = split_input(line)
+        if path is not None and not path.is_file():
+            print("找不到截图，请拖入本机的 PNG、JPEG 或 WebP 文件。")
+            continue
+        submit(inbox, msg, text, str(path) if path is not None else None)
 
 
 def main():
-    asyncio.run(run_chat())
+    with tempfile.TemporaryDirectory(prefix="yellowfish-chat-") as folder:
+        asyncio.run(run_chat(folder, open_browser="--open-browser" in sys.argv))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("模拟测试已结束。")

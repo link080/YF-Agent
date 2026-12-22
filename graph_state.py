@@ -1,22 +1,32 @@
-"""LangGraph 状态定义"""
-from typing import TypedDict, List, Dict, Optional, Annotated
-from langgraph.graph.message import add_messages
+"""Single turn graph input, output and transient fields."""
+
+from typing import TypedDict
 
 
-class XianyuState(TypedDict):
-    """贯穿整个图的共享状态"""
+class XianyuState(TypedDict, total=False):
     user_msg: str
+    message_count: int
+    extra_answer: str
     item_desc: str
-    context: List[Dict]
+    context: list[dict]
     formatted_context: str
     intent: str
+    confidence: float | None
+    raw_intent: str
+    raw_confidence: float
     bargain_count: int
-    messages: Annotated[list, add_messages]
-    tool_loop_count: int
     response: str
-    temperature: float
-    use_tools: bool
-    enable_search: bool
+    reply_task: str
+    reply_source: str
     booking_status: str
-    last_msg_timestamp: float
-    key_info: Dict[str, str]
+    key_info: dict[str, str]
+    choices: list[str]
+    room_prices: dict
+    rates_expire: float
+    quote: dict | None
+    quote_requested: bool
+    screenshot: dict | None
+    has_image: bool
+    image_fields: dict
+    handoff: tuple[str, str]
+    next_step: str

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>闲鱼模拟聊天 · 酒店预订客服</title>
+  <link rel="stylesheet" href="/static/simulation.css">
+  <script defer src="/static/simulation.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="fish" viewBox="0 0 100 76">
+    <path fill="#ffb92f" d="M36 20Q44 -2 52 4Q59 7 61 20M75 37Q103 4 97 34L94 43L98 57Q100 76 74 54M40 56Q53 83 60 63Z"/>
+    <path fill="#ffdc32" d="M3 39C5 18 32 5 58 13C75 18 85 34 80 49C74 69 39 73 16 60Q0 52 3 39Z"/>
+    <path fill="#ffba31" d="M58 39Q75 28 70 46Q65 56 58 39"/>
+    <g fill="#222329"><ellipse cx="20" cy="35" rx="3" ry="4"/><ellipse cx="44" cy="32" rx="3" ry="4"/></g>
+    <path d="M27 43Q33 51 40 41" stroke="#222329" stroke-width="3" stroke-linecap="round" fill="none"/>
+    <path d="M14 43h4m28-2h4" stroke="#ff8960" stroke-width="4" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="bell" viewBox="0 0 24 24"><path d="M3 16a9 9 0 0 1 18 0zM2 19h20M12 7V4M10 4h4M7 13q.5-2 3-3"/></symbol>
+  <symbol id="cross" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></symbol>
+  <symbol id="board" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M10 9v12"/></symbol>
+</svg>
+<header class="bar">
+  <div>
+    <svg aria-hidden="true" class="logo"><use href="#fish"/></svg>
+    <h1>闲鱼模拟聊天</h1><span class="tag">本机测试</span>
+    <a href="/dashboard"><svg class="icon" aria-hidden="true"><use href="#board"/></svg>管理看板</a>
+  </div>
+</header>
+<main>
+  <section class="chat panel" aria-label="模拟对话">
+    <header class="chat-head">
+      <div class="avatar"><svg class="icon" aria-hidden="true"><use href="#bell"/></svg></div>
+      <div class="profile"><h2>酒店预订客服</h2><div id="status" role="status">连接中…</div></div>
+      <button type="button" class="quiet" id="inspect">详情</button>
+      <button type="button" class="quiet" id="reset" disabled>
+        <svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>新对话
+      </button>
+    </header>
+    <div id="feed" tabindex="0" aria-label="聊天记录">
+      <div id="welcome">
+        <svg class="art" viewBox="0 0 200 130" aria-hidden="true">
+          <ellipse cx="99" cy="118" rx="48" ry="5" fill="#e8eaef"/>
+          <path fill="#aaead7" d="M127 8h35a14 14 0 0 1 14 14v11a14 14 0 0 1-14 14h-13l-12 9 1-9h-11a14 14 0 0 1-14-14V22a14 14 0 0 1 14-14"/>
+          <g fill="#225e51"><circle cx="133" cy="28" r="3"/><circle cx="145" cy="28" r="3"/><circle cx="157" cy="28" r="3"/></g>
+          <path fill="#ffbc39" d="m47 23 3 9 9 3-9 3-3 9-3-9-9-3 9-3zm116 57 2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/>
+          <g stroke="#9dc7df" stroke-width="2.5" fill="none"><circle cx="30" cy="69" r="4"/><circle cx="19" cy="54" r="2"/></g>
+          <use href="#fish" x="41" y="31" width="111" height="84" transform="rotate(-8 95 72)"/>
+        </svg>
+        <h2>发条消息，试试客服怎么回</h2>
+        <p>你现在是买家，可以直接提问，也可以发订房截图。</p>
+        <div id="suggestions"><button type="button">这个酒店明天的大床房多少钱？</button><button type="button">我要订两间双床房</button></div>
+      </div>
+      <div id="messages" role="log" aria-label="对话消息"></div>
+      <div id="typing" hidden aria-hidden="true"><i></i><i></i><i></i><span></span></div>
+    </div>
+    <form id="composer">
+      <div class="tools">
+        <input hidden id="upload" type="file" accept="image/jpeg,image/png,image/webp">
+        <button type="button" id="choose" title="选择截图，支持 JPG、PNG、WebP，最大 8 MiB">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="m4 18 5-4 3 2 5-6 4 5"/></svg>发图片
+        </button>
+        <span class="hint">可粘贴或拖入截图</span>
+        <a id="window" href="/dashboard#merge-settings" target="_blank" rel="noopener">消息合并设置</a>
+      </div>
+      <div id="attachment" hidden><img alt="待发送截图" id="preview"><button type="button" id="remove" aria-label="移除截图"><svg class="icon"><use href="#cross"/></svg></button></div>
+      <textarea id="draft" rows="2" maxlength="2000" aria-label="买家消息" placeholder="以买家身份输入消息…"></textarea>
+      <div id="error" role="alert"></div>
+      <div class="actions">
+        <span class="hint">Enter 发送，Shift + Enter 换行</span>
+        <button id="send" disabled>发送<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+      </div>
+    </form>
+    <div id="drop" hidden>松开鼠标添加截图</div>
+  </section>
+  <div id="side">
+    <aside class="panel" id="info" aria-label="测试详情">
+      <section>
+        <header><h2>订房信息</h2><span id="stage">待填写</span></header>
+        <dl id="fields"></dl>
+        <div id="warning" role="status" hidden></div>
+      </section>
+      <section>
+        <header><h2>测试详情</h2><a id="trace-link" href="/traces" target="_blank" rel="noopener">回复分析 ↗</a></header>
+        <dl id="metrics"></dl>
+        <div class="ocr"><h3>最近一次截图识别</h3><p id="recognition">尚未收到截图</p></div>
+      </section>
+      <footer>本机模拟，不连接闲鱼。发送后可能调用在线模型和实际查价服务。</footer>
+    </aside>
+  </div>
+</main>
+<dialog id="details" aria-label="测试详情"><button class="close" aria-label="关闭详情"><svg class="icon"><use href="#cross"/></svg></button></dialog>
+<dialog id="viewer" aria-label="查看截图"><button class="close" aria-label="关闭截图"><svg class="icon"><use href="#cross"/></svg></button><img alt="已发送的截图"></dialog>
+</body>
+</html>

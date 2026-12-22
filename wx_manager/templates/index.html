@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="wx-save-token" content="{{ save_token }}">
+  <title>微信监听管理台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='manager.css', v=asset_version) }}">
+  <script src="{{ url_for('static', filename='manager.js', v=asset_version) }}" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">微</span>
+      <div><strong>微信监听</strong><small>本地管理台</small></div>
+    </div>
+    <nav aria-label="管理功能" class="navigation">
+      <button type="button" data-view="cd" aria-current="page"><span class="nav-icon icon-search" aria-hidden="true"></span>酒店 CD 查询</button>
+      <button type="button" data-view="accounts"><span class="nav-icon icon-accounts" aria-hidden="true"></span>账户管理</button>
+      <button type="button" data-view="rules"><span class="nav-icon icon-rules" aria-hidden="true"></span>词条与监听</button>
+    </nav>
+    <div class="sidebar-footer">
+      <div id="link-state" class="connection" aria-live="polite"><span class="state-dot"></span><span>正在读取配置</span></div>
+      <p id="revision">本机配置</p>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div class="breadcrumb"><span>管理台</span><span aria-hidden="true">/</span><strong id="page-name">酒店 CD 查询</strong></div>
+      <div class="local-date" id="local-date">北京时间</div>
+    </header>
+    <div class="workspace">
+      <p id="script-status" class="banner" role="status">正在启动管理台。若一直停在这里，请用 Edge 或 Chrome 打开当前地址并按 Ctrl+F5。</p>
+      <p id="global-message" class="banner" role="status" hidden></p>
+      <section class="panel listener-panel" aria-labelledby="listener-title">
+        <div class="listener-row">
+          <div class="listener-heading">
+            <h2 id="listener-title">微信监听</h2>
+            <span id="listener-status" class="pill" role="status">正在读取状态…</span>
+          </div>
+          <div class="listener-actions">
+            <button type="button" id="start-listener" class="button primary" disabled>开始监听</button>
+            <button type="button" id="stop-listener" class="button quiet" disabled>停止监听</button>
+          </div>
+        </div>
+        <p id="listener-message" class="banner" role="status" hidden></p>
+      </section>
+
+      <section id="view-cd" class="view">
+        <div class="page-head">
+          <div><h1>酒店 CD 查询</h1><p>查最近记录、恢复日期和剩余天数。可按酒店名或关键词搜索。</p></div>
+        </div>
+        <form id="search-form" class="panel search-panel" role="search">
+          <label class="query-label" for="hotel-query">酒店名称</label>
+          <div class="search-fields">
+            <div class="search-input"><span class="nav-icon icon-search" aria-hidden="true"></span><input id="hotel-query" type="search" placeholder="输入景德镇或桔子水晶" maxlength="180" autocomplete="off"></div>
+            <select id="account-scope" aria-label="选择查询账户"><option value="">全部账户</option></select>
+            <button type="submit" class="button primary">查询 CD</button>
+          </div>
+          <p class="field-help">按北京时间计算。同一账户同一家酒店以最新记录为准，满 30 个自然日可用。</p>
+        </form>
+
+        <div class="metrics" aria-label="CD 查询概览">
+          <div class="metric"><span>启用账户</span><strong id="active-accounts">—</strong><small id="account-metric-note">账户配置</small></div>
+          <div class="metric metric-cd"><span>CD 中</span><strong id="active-cd">—</strong><small>按账户和酒店计</small></div>
+          <div class="metric metric-review"><span>待核对</span><strong id="needs-review">—</strong><small>日期异常或读表失败</small></div>
+        </div>
+
+        <section class="panel results-panel" aria-labelledby="results-title">
+          <div class="panel-heading">
+            <div><h2 id="results-title">当前 CD</h2><p id="results-note" aria-live="polite">正在读取记录表…</p></div>
+            <button type="button" class="button quiet" id="refresh-cd">刷新记录</button>
+          </div>
+          <div class="table-scroll" id="results-table-box" hidden>
+            <table class="results-table">
+              <thead><tr><th scope="col">酒店</th><th scope="col">账户</th><th scope="col">状态</th><th scope="col">最近记录</th><th scope="col">可用日期</th><th scope="col">剩余</th></tr></thead>
+              <tbody id="results-body"></tbody>
+            </table>
+          </div>
+          <div id="results-empty" class="empty" hidden></div>
+          <div id="pager" class="pager" hidden><button type="button" id="prev-page" class="button quiet">上一页</button><span id="page-count"></span><button type="button" id="next-page" class="button quiet">下一页</button></div>
+        </section>
+      </section>
+
+      <section id="view-accounts" class="view" hidden>
+        <div class="page-head">
+          <div><h1>账户管理</h1><p>设置账户等级、记录表和定向任务词。停用的账户仍可查询历史 CD。</p></div>
+          <button type="button" id="add-account" class="button primary" disabled>添加账户</button>
+        </div>
+        <section class="panel results-panel" aria-labelledby="account-title">
+          <div class="panel-heading"><div><h2 id="account-title">账户列表</h2><p id="account-note">正在读取配置…</p></div></div>
+          <div class="table-scroll" id="accounts-table-box" hidden>
+            <table class="accounts-table"><thead><tr><th scope="col">账户</th><th scope="col">等级</th><th scope="col">状态</th><th scope="col">定向词</th><th scope="col">酒店记录表</th><th scope="col">操作</th></tr></thead><tbody id="accounts-body"></tbody></table>
+          </div>
+          <div id="accounts-empty" class="empty" hidden>还没有账户。添加账户后即可绑定记录表。</div>
+        </section>
+      </section>
+
+      <section id="view-rules" class="view" hidden>
+        <div class="page-head"><div><h1>词条与监听</h1><p>编辑全局规则。单个账户的定向酒店词和专属屏蔽词在「账户管理」中编辑。</p></div></div>
+        <section class="panel form-panel" aria-labelledby="keywords-title">
+          <header><h2 id="keywords-title">全局词条</h2><p>每行一个词，按包含匹配判定。</p></header>
+          <form id="trigger-template-form">
+            <fieldset id="trigger-template-fields" class="template-fields" disabled>
+              <legend>普通触发词</legend>
+              <div class="template-picker">
+                <label>模板<select id="trigger-template"></select></label>
+                <button id="new-trigger-template" class="button quiet" type="button">新建模板</button>
+                <button id="activate-trigger-template" class="button primary" type="button" disabled>立即启用</button>
+              </div>
+              <p id="active-trigger-template" class="field-help" role="status">正在读取模板…</p>
+              <label>模板名称<input name="template_name" required maxlength="48" autocomplete="off"></label>
+              <label>触发词<textarea name="template_words" rows="6" spellcheck="false"></textarea><span class="field-help">命中后仍需有通过 CD 检查的账户。</span></label>
+              <div class="save-row"><button id="save-trigger-template" class="button quiet" type="submit" disabled>保存模板</button></div>
+            </fieldset>
+            <p id="template-message" class="banner" role="status" hidden></p>
+          </form>
+          <div class="shared-words">
+            <label>公共屏蔽词<textarea name="normal_block" form="rules-form" rows="5" spellcheck="false"></textarea><span class="field-help">应用于勾选「继承公共屏蔽词」的账户。</span></label>
+          </div>
+        </section>
+        <form id="rules-form" class="rules-form">
+          <section class="panel form-panel" aria-labelledby="listen-title">
+            <header><h2 id="listen-title">监听对象</h2><p>群名和成员请填写微信中显示的完整名称，每行一个。</p></header>
+            <div class="form-grid">
+              <label>监听群<textarea name="listen_list" rows="6" spellcheck="false"></textarea></label>
+              <label>允许触发的成员<textarea name="listen_members" rows="6" spellcheck="false"></textarea></label>
+            </div>
+            <label class="assistant-field">收发助手<input name="assistant" type="text" required><span class="field-help">助手会自动加入监听，用于接收指令和通知。</span></label>
+          </section>
+          <div class="save-row"><p>公共屏蔽词和监听对象在下次开始监听时生效。</p><button class="button primary" type="submit" disabled>保存词条与监听</button></div>
+          <p id="rules-message" class="banner" role="status" hidden></p>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="account-dialog" aria-labelledby="dialog-title">
+    <form id="account-form">
+      <header class="dialog-head"><div><h2 id="dialog-title">添加账户</h2><p id="dialog-subtitle">定向词命中时，此账户仍需通过酒店 CD 检查。</p></div><button type="button" class="close-button" aria-label="关闭" data-cancel>×</button></header>
+      <div class="dialog-fields">
+        <div class="form-grid">
+          <label>账户名称<input name="name" required maxlength="80" autocomplete="off" placeholder="输入账户名称"></label>
+          <label>会员等级<select name="level"><option>铂金</option><option>金卡</option></select></label>
+        </div>
+        <label>酒店记录表<input name="workbook" autocomplete="off" spellcheck="false" placeholder="填写 .xlsx 的完整路径"><span class="field-help" id="workbook-help">新账户留空时使用桌面的同名记录表。</span></label>
+        <label id="create-row" class="check-row"><input type="checkbox" name="create" checked>文件不存在时创建空记录表</label>
+        <div class="check-options">
+          <label class="check-row"><input name="enabled" type="checkbox" checked>启用此账户</label>
+          <label class="check-row"><input name="inherit_common_block" type="checkbox" checked>继承公共屏蔽词</label>
+        </div>
+        <div class="form-grid">
+          <label>定向酒店词<textarea name="task_keywords" rows="5" spellcheck="false" placeholder="每行一个酒店词"></textarea></label>
+          <label>账户专属屏蔽词<textarea name="block" rows="5" spellcheck="false" placeholder="每行一个屏蔽词"></textarea></label>
+        </div>
+        <details class="optional-fields">
+          <summary>会员卡号和手机号</summary>
+          <div class="form-grid"><label>会员卡号<input name="card" autocomplete="off"></label><label>手机号<input name="phone" type="tel" autocomplete="off"></label></div>
+        </details>
+        <p id="account-message" class="banner" role="status" hidden></p>
+      </div>
+      <footer class="dialog-footer"><button type="button" class="button quiet" data-cancel>取消</button><button type="submit" class="button primary">保存账户</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

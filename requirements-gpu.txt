@@ -1,0 +1,17 @@
+# Windows x64 / Python 3.11. Install torch==2.10.0+cu128 from the
+# PyTorch cu128 index first, then install this file without --upgrade.
+-r requirements.txt
+torch==2.10.0+cu128
+transformers==5.15.1
+peft==0.20.0
+accelerate==1.14.0
+bitsandbytes==0.51.0
+trl==1.20.0
+datasets==5.2.0
+scikit-learn==1.8.0
+numpy>=2.2,<2.4
+langgraph==1.0.1
+langchain-core>=0.3.75,<1
+langchain-openai==0.3.8
+playwright==1.56.0
+flask>=3,<4

@@ -3,16 +3,20 @@
 """
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 import difflib
+from functools import lru_cache
 import json
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional
 
 
 from loguru import logger
 from openpyxl import Workbook, load_workbook
+
+from utils import hotel_catalog
 
 
 def _run_async(coro):
@@ -23,10 +27,48 @@ def _run_async(coro):
 
 DEFAULT_EXCEL_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "huazhu_hotels.xlsx")
 HOTELS_DB_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "hotels.xlsx")
+_PRICE_SAVE_LOCK = threading.Lock()
+_HOTEL_CACHE_LOCK = threading.Lock()
+HOTEL_LOOKUP_CACHE = os.path.join(os.path.dirname(__file__), "..", "data", "hotel_lookup_cache.json")
+
+
+def read_discovered_hotels():
+    try:
+        with open(HOTEL_LOOKUP_CACHE, encoding="utf-8") as handle:
+            records = json.load(handle)
+        return [h for h in records if isinstance(h, dict) and h.get("酒店名") and str(h.get("酒店ID", "")).isdigit()]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def cache_discovered_hotels(hotels):
+    with _HOTEL_CACHE_LOCK:
+        records = {str(h["酒店ID"]): h for h in read_discovered_hotels()}
+        records.update({str(h["酒店ID"]): h for h in hotels})
+        os.makedirs(os.path.dirname(HOTEL_LOOKUP_CACHE), exist_ok=True)
+        temp = HOTEL_LOOKUP_CACHE + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(list(records.values()), handle, ensure_ascii=False, indent=2)
+        os.replace(temp, HOTEL_LOOKUP_CACHE)
+
+
+def _result_dir():
+    return os.getenv("HOTEL_RESULT_DIR") or os.path.join(os.path.dirname(__file__), "..", "data")
+
+
+def hotel_database_version():
+    """库文件变化后，查价和客服同时刷新其门店索引。"""
+    versions = []
+    for path in (HOTELS_DB_PATH, HOTEL_LOOKUP_CACHE, hotel_catalog.CATALOG_PATH):
+        try:
+            versions.append(os.stat(path).st_mtime_ns)
+        except FileNotFoundError:
+            versions.append(0)
+    return tuple(versions)
 
 # 华住会品牌词典（按长度降序，优先匹配最长品牌）
 HUAZHU_BRANDS = sorted([
-    "桔子水晶", "桔子精选", "桔子酒店",
+    "桔子水晶", "桔子精选", "桔子酒店", "桔子", "海友",
     "全季", "全季大观",
     "汉庭优佳", "汉庭",
     "漫心", "漫心府",
@@ -59,6 +101,56 @@ def _normalize(name: str) -> str:
     for word in ['酒店', '分店', '大厦店', '楼店', '层店', '新店', '店']:
         name = name.replace(word, '')
     return name.strip()
+
+
+@lru_cache(maxsize=32768)
+def hotel_key(name):
+    """Keep the branch inside brackets, unlike the generic Excel text cleaner."""
+    return _normalize(re.sub(r"[()（）\[\]【】]", "", name)).casefold()
+
+
+_BRAND_KEYS = sorted({hotel_key(b) for b in HUAZHU_BRANDS}, key=len, reverse=True)
+
+
+def split_brand(key):
+    """Extract one explicit brand without losing the order of the location words."""
+    for brand in _BRAND_KEYS:
+        if brand not in key:
+            continue
+        before, _, after = key.partition(brand)
+        # 上海友谊路 contains 海友 across the city / road boundary.
+        if brand == "海友" and before.endswith("上") and after.startswith("谊"):
+            continue
+        before = re.sub(r"(?:附近|周边|旁边)?的?$", "", before)
+        after = re.sub(r"^(?:附近|周边|旁边)的?", "", after)
+        return brand, before + after
+    return "", key
+
+
+def hotel_matches(hotels, keyword):
+    """Return all equally eligible branches. Only a unique hit may be used for prices."""
+    key = hotel_key(keyword)
+    if not key:
+        return "none", []
+    literal = [h for h in hotels if h["酒店名"] == keyword]
+    if literal:
+        return "exact", literal
+    exact = [h for h in hotels if hotel_key(h["酒店名"]) == key]
+    if exact:
+        return "exact", exact
+
+    brand, location = split_brand(key)
+    matches = []
+    for h in hotels:
+        name = hotel_key(h["酒店名"])
+        if brand:
+            actual = hotel_key(h.get("品牌名") or "") or split_brand(name)[0]
+            if actual != brand:
+                continue
+            name = name.replace(brand, "", 1)
+        if location in name:
+            matches.append(h)
+    return "contains", matches
 
 
 def _read_excel(path: str) -> List[Dict[str, Any]]:
@@ -101,18 +193,141 @@ def _find_best_match(hotels: List[Dict], keyword: str, threshold: float = 0.4) -
 
 # ---------- Tool 1: 搜索酒店 + 实时查价（合并） ----------
 
-def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
+async def _read_hotel_rooms(page) -> List[Dict[str, str]]:
+    """跨 frame 读取当前房型，不依赖整页加载事件；忽略重渲染时失效的节点。"""
+    rooms = []
+    seen = set()
+    for frame in page.frames:
+        try:
+            items = await frame.query_selector_all("[class*='booking_item']")
+        except Exception:
+            continue
+        for item in items:
+            try:
+                name_el = await item.query_selector(".room_name")
+                price_el = await item.query_selector(".original_price")
+                name = ((await name_el.text_content()) or "").strip() if name_el else ""
+                price = ((await price_el.text_content()) or "").strip() if price_el else ""
+                if name and (name, price) not in seen:
+                    seen.add((name, price))
+                    rooms.append({"房型名": name, "价格": price})
+            except Exception:
+                continue
+    return rooms
+
+
+async def _wait_for_hotel_rooms(page, timeout_ms=25000, poll_interval=0.5):
+    """等待实际房型和报价稳定出现，避免把空壳节点当成加载完成。"""
+    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    previous = None
+    latest = []
+    scrolled = False
+    while True:
+        rooms = await _read_hotel_rooms(page)
+        if rooms:
+            latest = rooms
+        if rooms == previous and any(room["价格"] for room in rooms):
+            return rooms
+        previous = rooms
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return latest
+        if not scrolled and remaining < timeout_ms / 2000:
+            try:
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            except Exception:
+                pass
+            scrolled = True
+        await asyncio.sleep(min(poll_interval, remaining))
+
+
+async def _fetch_hotel_rooms(context, detail_url, debug_dir, attempts=2):
+    """导航与业务数据分开等待，失败时用新页面重试一次。"""
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    last_error = "官网页面未加载出房型信息"
+    for attempt in range(1, attempts + 1):
+        page = await context.new_page()
+        obtained_quote = False
+        try:
+            logger.debug(f"[search_hotel_price] 访问详情页（{attempt}/{attempts}）: {detail_url}")
+            try:
+                # 只等主文档响应开始，房型是否可用由下方 DOM 检查决定。
+                response = await page.goto(detail_url, wait_until="commit", timeout=25000)
+                if response is not None and response.status >= 400:
+                    raise RuntimeError(f"官网返回 HTTP {response.status}")
+            except PlaywrightTimeoutError as exc:
+                logger.warning(f"[search_hotel_price] 导航等待超时，继续检查已加载的房型: {exc}")
+
+            rooms = await _wait_for_hotel_rooms(page)
+            if any(room["价格"] for room in rooms):
+                obtained_quote = True
+                logger.info(f"[search_hotel_price] 第 {attempt} 次访问取得 {len(rooms)} 个房型")
+                return rooms
+            last_error = "官网已显示房型，但未返回报价" if rooms else "官网页面未加载出房型信息"
+        except Exception as exc:
+            logger.warning(f"[search_hotel_price] 第 {attempt} 次访问失败: {exc}")
+            last_error = "官网连接失败或页面暂时不可用"
+        finally:
+            if attempt == attempts and not obtained_quote:
+                try:
+                    os.makedirs(debug_dir, exist_ok=True)
+                    shot_path = os.path.join(debug_dir, datetime.now().strftime("hotel_%Y%m%d_%H%M%S_%f.png"))
+                    await page.screenshot(path=shot_path, full_page=True, timeout=3000)
+                    logger.debug(f"[search_hotel_price] 末次页面截图: {shot_path}")
+                except Exception:
+                    pass
+            await page.close()
+        if attempt < attempts:
+            logger.info("[search_hotel_price] 暂未取得报价，稍后用新页面重试")
+            await asyncio.sleep(1)
+    return {"error": f"{last_error}（已尝试 {attempts} 次），请稍后重试或打开官网核对。", "来源": detail_url}
+
+
+async def _fetch_stay(context, detail_url, debug_dir, start, end, hotel_id):
+    """The chat channel checks each night as well as availability for the entire stay."""
+    rooms = await _fetch_hotel_rooms(context, detail_url, debug_dir)
+    nights = (end - start).days
+    if nights <= 1 or not isinstance(rooms, list) or not rooms:
+        return rooms, {}
+    daily = {}
+
+    async def fetch_day(offset):
+        day = start + timedelta(days=offset)
+        key = day.strftime("%Y-%m-%d")
+        tomorrow = (day + timedelta(days=1)).strftime("%Y-%m-%d")
+        url = (f"https://hrewards.huazhu.com/hotel/detail?checkInDate={key}"
+               f"&checkOutDate={tomorrow}&hotelId={hotel_id}")
+        daily[key] = await _fetch_hotel_rooms(context, url, debug_dir)
+
+    # Bound concurrent tabs and stop on the first incomplete pair.
+    for offset in range(0, nights, 2):
+        await asyncio.gather(*(fetch_day(i) for i in range(offset, min(offset + 2, nights))))
+        if any(not isinstance(items, list) or not items for items in daily.values()):
+            return {"error": "逐晚价格不完整", "来源": detail_url}, {}
+    return rooms, daily
+
+
+def search_hotel_price(hotel_name: str, check_in: str, check_out: str,
+                       hotel_id: Optional[str] = None, *, with_nightly: bool = False) -> str:
     """
     根据酒店名查询ID，爬取华住会详情页获取所有房型及实时价格
     """
-    from playwright.async_api import async_playwright
+    try:
+        start = datetime.strptime(check_in, "%Y-%m-%d")
+        end = datetime.strptime(check_out, "%Y-%m-%d")
+        if end <= start:
+            raise ValueError("离店日期必须晚于入住日期")
+    except (ValueError, TypeError) as exc:
+        return json.dumps({"error": f"日期无效: {exc}"}, ensure_ascii=False)
 
     # 1. 从 hotels.xlsx 查找酒店ID
     hotel_db = _load_hotel_db()
     if not hotel_db:
         return json.dumps({"error": "酒店ID数据库为空，请确认 data/hotels.xlsx 存在"}, ensure_ascii=False)
 
-    matched = _find_hotel_by_name(hotel_db, hotel_name)
+    matched = (next((h for h in hotel_db if h["酒店ID"] == str(hotel_id)), None)
+               if hotel_id else _find_hotel_by_name(hotel_db, hotel_name))
     if not matched:
         return json.dumps({"error": f"未找到 '{hotel_name}' 对应的酒店记录"}, ensure_ascii=False)
 
@@ -127,6 +342,7 @@ def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
     )
 
     async def _crawl():
+        from playwright.async_api import async_playwright
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
@@ -139,108 +355,47 @@ def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
                     "--disable-web-security",
                 ]
             )
-            context = await browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                viewport={"width": 1920, "height": 1080},
-                locale="zh-CN",
-                timezone_id="Asia/Shanghai",
-            )
-            await context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-                Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-                Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
-                window.chrome = {runtime: {}};
-            """)
-            await context.set_extra_http_headers({
-                "Referer": "https://hrewards.huazhu.com/",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            })
-            page = await context.new_page()
-
-            logger.debug(f"[search_hotel_price] 访问详情页: {detail_url}")
-            debug_dir = os.path.join(os.path.dirname(__file__), "..", "data")
             try:
-                await page.goto(detail_url, wait_until="domcontentloaded", timeout=30000)
-            except Exception as e:
-                logger.warning(f"[search_hotel_price] 页面加载异常: {e}")
+                context = await browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    viewport={"width": 1920, "height": 1080},
+                    locale="zh-CN",
+                    timezone_id="Asia/Shanghai",
+                )
+                await context.add_init_script("""
+                    Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+                    Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+                    Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
+                    window.chrome = {runtime: {}};
+                """)
+                await context.set_extra_http_headers({
+                    "Referer": "https://hrewards.huazhu.com/",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                })
+                debug_dir = os.path.join(_result_dir(), "hotel_debug")
+                try:
+                    crawl = (
+                        _fetch_stay(context, detail_url, debug_dir, start, end, hotel_id)
+                        if with_nightly else _fetch_hotel_rooms(context, detail_url, debug_dir)
+                    )
+                    return await asyncio.wait_for(crawl, timeout=95)
+                except asyncio.TimeoutError:
+                    return {"error": "官网查询超过 95 秒，已停止本次访问，请稍后重试。", "来源": detail_url}
+            finally:
                 await browser.close()
-                return {"error": f"页面加载超时: {e}"}
-
-            # ── 等待房型数据加载（跨所有 frame 搜索）──
-            rooms = []
-            booking_items = []
-            selectors_to_try = [".booking_item", "[class*='booking_item']"]
-
-            # 等网络空闲，确保 booking_item 的 XHR 请求完成
-            try:
-                await page.wait_for_load_state("networkidle", timeout=15000)
-            except Exception:
-                pass
-
-            # 扫所有 frame（booking_item 可能在子 iframe 中）
-            frames = page.frames
-            logger.debug(f"[search_hotel_price] 共 {len(frames)} 个 frame")
-            for i, frame in enumerate(frames):
-                for sel in selectors_to_try:
-                    items = await frame.query_selector_all(sel)
-                    if items:
-                        logger.info(f"[search_hotel_price] frame[{i}] 找到 {len(items)} 个 {sel}")
-                        booking_items = items
-                        break
-                if booking_items:
-                    break
-
-            # 兜底：滚动触发懒加载后再扫一次
-            if not booking_items:
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                await asyncio.sleep(3)
-                await page.evaluate("window.scrollTo(0, 0)")
-                await asyncio.sleep(2)
-                for frame in page.frames:
-                    for sel in selectors_to_try:
-                        items = await frame.query_selector_all(sel)
-                        if items:
-                            logger.info(f"[search_hotel_price] 滚动后 frame 找到 {len(items)} 个 {sel}")
-                            booking_items = items
-                            break
-                    if booking_items:
-                        break
-
-            logger.debug(f"[search_hotel_price] 找到 {len(booking_items)} 个 booking_item")
-
-            # 调试：仍然找不到时保存截图
-            if not booking_items:
-                shot_path = os.path.join(debug_dir, "debug_hotel_screenshot.png")
-                try:
-                    await page.screenshot(path=shot_path, full_page=True)
-                    logger.warning(f"截图已保存: {shot_path}")
-                    frames = page.frames
-                    logger.warning(f"页面共 {len(frames)} 个 frame:")
-                    for i, f in enumerate(frames):
-                        logger.warning(f"  frame[{i}]: url={f.url[:150]}")
-                except Exception:
-                    pass
-
-            # ── 提取房型信息 ──
-            for item in booking_items:
-                try:
-                    room_name_el = await item.query_selector(".room_name")
-                    room_name = (await room_name_el.text_content()).strip() if room_name_el else ""
-                    price_el = await item.query_selector(".original_price")
-                    price = (await price_el.text_content()).strip() if price_el else ""
-                    if room_name:
-                        rooms.append({"房型名": room_name, "价格": price})
-                except Exception:
-                    continue
-
-            await browser.close()
-            return rooms
 
     try:
         rooms = _run_async(_crawl())
+        if with_nightly and isinstance(rooms, tuple):
+            rooms, daily = rooms
+        else:
+            daily = {}
     except Exception as e:
         return json.dumps({"error": f"爬取失败: {e}"}, ensure_ascii=False)
+
+    if isinstance(rooms, dict):
+        return json.dumps(rooms, ensure_ascii=False)
 
     if not rooms:
         return json.dumps({
@@ -252,7 +407,13 @@ def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
         }, ensure_ascii=False)
 
     # 保存到本地 Excel
-    _save_price_to_excel(matched_name, hotel_id, check_in, check_out, rooms)
+    warning = None
+    try:
+        with _PRICE_SAVE_LOCK:
+            _save_price_to_excel(matched_name, hotel_id, check_in, check_out, rooms)
+    except Exception as exc:
+        logger.warning(f"查价成功，但 Excel 保存失败: {exc}")
+        warning = "实时报价已获取，但本地 Excel 保存失败，请检查文件是否被占用。"
 
     return json.dumps({
         "酒店名": matched_name,
@@ -262,6 +423,10 @@ def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
         "入住日期": check_in,
         "离店日期": check_out,
         "房型": rooms,
+        **({"逐晚房型": daily} if with_nightly else {}),
+        "来源": detail_url,
+        "查询时间": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "warning": warning,
     }, ensure_ascii=False, indent=2)
 
 
@@ -269,50 +434,43 @@ def search_hotel_price(hotel_name: str, check_in: str, check_out: str) -> str:
 
 def _load_hotel_db(path: str = HOTELS_DB_PATH) -> List[Dict[str, str]]:
     """加载 hotels.xlsx 酒店ID数据库，返回 [{酒店名, 酒店ID, 城市名, 城市ID, 品牌名, 品牌类型}]"""
-    if not os.path.exists(path):
-        logger.warning(f"[search_hotel_price] 酒店ID数据库不存在: {path}")
-        return []
-    wb = load_workbook(path, read_only=True)
-    ws = wb.active
-    if ws.max_row <= 1:
-        wb.close()
-        return []
     hotels = []
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        hotels.append({
-            "酒店名": str(row[0] or ""),
-            "酒店ID": str(row[1] or ""),
-            "城市名": str(row[2] or ""),
-            "城市ID": str(row[3] or ""),
-            "品牌名": str(row[4] or ""),
-            "品牌类型": str(row[5] or ""),
-        })
-    wb.close()
+    if os.path.exists(path):
+        wb = load_workbook(path, read_only=True)
+        try:
+            for row in wb.active.iter_rows(min_row=2, values_only=True):
+                hotels.append({
+                    "酒店名": str(row[0] or ""),
+                    "酒店ID": str(row[1] or ""),
+                    "城市名": str(row[2] or ""),
+                    "城市ID": str(row[3] or ""),
+                    "品牌名": str(row[4] or ""),
+                    "品牌类型": str(row[5] or ""),
+                })
+        finally:
+            wb.close()
+    else:
+        logger.warning(f"[search_hotel_price] 酒店ID数据库不存在: {path}")
+    if os.path.abspath(path) == os.path.abspath(HOTELS_DB_PATH):
+        by_id = {str(h["酒店ID"]): h for h in hotels}
+        for hotel in hotel_catalog.read_hotels(hotel_catalog.CATALOG_PATH):
+            by_id.setdefault(hotel["酒店ID"], hotel)
+        by_id.update({str(h["酒店ID"]): h for h in read_discovered_hotels()})
+        return list(by_id.values())
     return hotels
 
 
-def _find_hotel_by_name(hotels: List[Dict], keyword: str, threshold: float = 0.5) -> Optional[Dict]:
-    """从酒店ID数据库中模糊匹配酒店，返回最佳匹配"""
-    kw = _normalize(keyword)
-    best = None
-    best_score = 0.0
-    for h in hotels:
-        name = _normalize(h["酒店名"])
-        if kw in name or name in kw:
-            score = 0.9
-        else:
-            score = difflib.SequenceMatcher(None, kw, name).ratio()
-        if score > best_score and score >= threshold:
-            best_score = score
-            best = h
-    return best
+def _find_hotel_by_name(hotels: List[Dict], keyword: str) -> Optional[Dict]:
+    """A name-only tool call has no selection UI, so do not guess a branch."""
+    _, matches = hotel_matches(hotels, keyword)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _save_price_to_excel(hotel_name: str, hotel_id: str, check_in: str, check_out: str, rooms: list,
                          path: str = None) -> None:
     """保存查价结果到 Excel，同酒店同日期覆盖旧数据，不同追加"""
     if path is None:
-        path = os.path.join(os.path.dirname(__file__), "..", "data", "hotel_prices.xlsx")
+        path = os.path.join(_result_dir(), "hotel_prices.xlsx")
 
     headers = ["酒店名", "酒店ID", "入住日期", "离店日期", "房型名", "价格", "查询时间"]
     query_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -328,10 +486,12 @@ def _save_price_to_excel(hotel_name: str, hotel_id: str, check_in: str, check_ou
                     existing_rows.append(list(row))
             wb.close()
         except Exception:
-            existing_rows = []
+            # 读取失败时保留原文件，避免覆盖掉已有历史。
+            raise
 
     # 移除同酒店同日期的旧记录
-    filtered = [r for r in existing_rows if not (r[0] == hotel_name and r[2] == check_in)]
+    filtered = [r for r in existing_rows
+                if not (str(r[1]) == str(hotel_id) and r[2] == check_in and r[3] == check_out)]
 
     # 追加新记录
     for room in rooms:

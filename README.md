@@ -1,141 +1,85 @@
-# YF-Agent - 智能闲鱼客服机器人系统
+# YF-Agent · 闲鱼酒店客服
 
-[![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/) [![LLM Powered](https://img.shields.io/badge/LLM-powered-FF6F61)](https://platform.openai.com/)
+YF-Agent 处理酒店询价、预订、议价和常规咨询。买家可以分多条消息补充入住日期、房型和人数，也可以发订房截图。客服核对条件后查询房价，买家修改条件时重新核价，最终确认后转交人工下单。
 
-专为闲鱼平台打造的AI值守解决方案，实现闲鱼平台7×24小时自动化值守，支持多专家协同决策、智能议价和上下文感知对话。 
+[独立查价指南](docs/hotel-price.md) · [客服运行说明](docs/customer-runtime.md) · [本地 Qwen 训练与评测](docs/local-qwen.md) · [GPU 环境](docs/gpu-environment.md)
 
+本分支提供闲鱼客服和独立查价工作台。Redis 会话恢复与候选酒店检索演示见 [main 分支](https://github.com/link080/YF-Agent/tree/main#readme)。
 
-## 🌟 核心特性
-
-### 智能对话引擎
-| 功能模块   | 技术实现            | 关键特性                                                     |
-| ---------- | ------------------- | ------------------------------------------------------------ |
-| 上下文感知 | 会话历史存储        | 轻量级对话记忆管理，完整对话历史作为LLM上下文输入            |
-| 专家路由   | LLM prompt+规则路由 | 基于提示工程的意图识别 → 专家Agent动态分发，支持议价/技术/客服多场景切换 |
-
-### 业务功能矩阵
-| 模块     | 已实现                        | 规划中                       |
-| -------- | ----------------------------- | ---------------------------- |
-| 核心引擎 | ✅ LLM自动回复<br>✅ 上下文管理 | 🔄 情感分析增强               |
-| 议价系统 | ✅ 阶梯降价策略                | 🔄 市场比价功能               |
-| 技术支持 | ✅ 网络搜索整合                | 🔄 RAG知识库增强              |
-| 工具系统 | ✅ 酒店查价Tool<br>✅ 批量爬取Tool | 🔄 RAG知识库增强 |
-| 运维监控 | ✅ 基础日志                    | 🔄 钉钉集成<br>🔄  Web管理界面 |
-
-## 🛠 工具系统
-
-### 酒店数据工具（`utils/hotel_tools.py`）
-
-专为酒店订房客服场景设计，提供三个 Tool：
-
-| 工具名 | 触发场景 | 功能说明 |
-| ------ | -------- | -------- |
-| `search_hotel_price` | 查询酒店价格/预订 | 根据酒店名匹配ID，爬取华住会详情页获取所有房型及实时报价，结果自动保存至本地 Excel |
-| `crawl_hotels` | 定时更新数据 | 批量爬取华住会指定城市酒店，刷新本地 Excel 缓存 |
-
-### Tool 分发器（`tools.py`）
-
-统一的 Tool 注册与执行接口，提供：
-
-- `get_tool_schema()` — 返回 OpenAI Function Calling 格式的工具定义
-- `has_tool(name)` — 检查工具是否存在
-- `execute_tool(name, params)` — 分发器，路由到对应 handler 并截断大结果
-
-## 🎨效果图
-<div align="center">
-  <img src="./images/demo1.png" width="600" alt="客服">
-  <br>
-  <em>图1: 客服随叫随到</em>
-</div>
-
-
-<div align="center">
-  <img src="./images/demo2.png" width="600" alt="议价专家">
-  <br>
-  <em>图2: 阶梯式议价</em>
-</div>
-
-<div align="center">
-  <img src="./images/demo3.png" width="600" alt="技术专家"> 
-  <br>
-  <em>图3: 技术专家上场</em>
-</div>
-
-<div align="center">
-  <img src="./images/log.png" width="600" alt="后台log"> 
-  <br>
-  <em>图4: 后台log</em>
-</div>
-
-### 环境要求
-- Python 3.8+
-
-### 安装步骤
-```bash
-1. 克隆仓库
-git clone https://github.com/link080/YF-Agent.git
-cd YF-Agent
-
-2. 安装依赖
-```bash
-pip install -r requirements.txt
-
-# 如需使用酒店爬取工具，安装 Playwright 浏览器
-playwright install chromium
+```powershell
+git clone --branch codex/yellowfish-agent --single-branch https://github.com/link080/YF-Agent.git YF-Agent-local
+cd YF-Agent-local
 ```
 
-3. 配置环境变量
-创建一个 `.env` 文件，包含以下内容，也可直接重命名 `.env.example` ：
-#必配配置
-API_KEY=apikey通过模型平台获取
-COOKIES_STR=填写网页端获取的cookie
-MODEL_BASE_URL=模型地址
-MODEL_NAME=模型名称
-#可选配置
-TOGGLE_KEYWORDS=接管模式切换关键词，默认为句号（输入句号切换为人工接管，再次输入则切换AI接管）
-SIMULATE_HUMAN_TYPING=True/False #模拟人工回复延迟
+## 先试一次查价
 
-注意：默认使用的模型是通义千问，如需使用其他API，请自行修改.env文件中的模型地址和模型名称；
-COOKIES_STR自行在闲鱼网页端获取cookies(网页端F12打开控制台，选择Network，点击Fetch/XHR,点击一个请求，查看cookies)
+在 Windows 上准备 Python 3.11，双击 [启动酒店查价.bat](启动酒店查价.bat)。首次运行会检查 Python 依赖并安装 Chromium，随后打开 [本地查价工作台](http://127.0.0.1:8081)。独立查价可直接使用本地规则解析条件，无需闲鱼账号或模型权重。
 
-4. 创建提示词文件prompts/*_prompt.txt（也可以直接将模板名称中的_example去掉），否则默认读取四个提示词模板中的内容
+1. 输入「帮我查全季上海虹桥机场酒店，高级大床房，明天入住，住一晚」，或按 Ctrl+V 粘贴订房截图。
+2. 核对门店、房型与日期后提交。遇到同名门店时，在查询卡片中选择具体分店。
+3. 选择「基于此查询修改」，输入「换成双床房，住两晚」。每次查询独立显示进度和结果。
+
+工作台从本地目录中匹配门店，再通过 Playwright 访问华住会详情页。实时查价需要网络，结果取决于官网当时可见的房型与价格。截图只用于提取查询条件。
+
+<details>
+<summary>查看查价工作台截图</summary>
+
+![同时提交多组订房条件并分别查看进度](images/hotel-price-batch-preview.png)
+
+</details>
+
+## 运行客服
+
+使用 Windows PowerShell 在项目根目录安装客服依赖。需要本地 Qwen 时，按 [GPU 环境说明](docs/gpu-environment.md) 创建带 CUDA 的环境。
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
 ```
 
-### 使用方法
+客服用 BGE-M3 做首轮意图分类。按 [模型配置](models/config.py) 准备 BGE-M3 基座，并将训练好的分类器权重放在 `models/output/train_model/intent_model/pytorch_model.bin`。基座路径需与该目录内的 `intent_config.json` 一致。仓库不随附模型权重和本地适配器。
 
-运行主程序：
-```bash
-python main.py
+| 场景 | Windows 入口 | 使用条件 |
+| --- | --- | --- |
+| 网页模拟 | [启动闲鱼客服测试.bat](启动闲鱼客服测试.bat) | 访问 [模拟聊天](http://127.0.0.1:8083/simulation)，可调用在线模型和实时查价服务 |
+| 本地 Qwen 模拟 | [启动本地Qwen客服测试.bat](启动本地Qwen客服测试.bat) | 访问 [本地模型模拟页](http://127.0.0.1:8084/simulation)，另需 Qwen2.5-1.5B-Instruct 基座、LoRA 适配器与 NVIDIA GPU |
+| 正式客服 | [启动闲鱼客服正式.bat](启动闲鱼客服正式.bat) | 连接闲鱼并自动回复真实买家，可在 [管理看板](http://127.0.0.1:8080/dashboard) 接管会话 |
+| 微信监听管理 | [启动微信监听管理.bat](启动微信监听管理.bat) | 独立运行，需安装 [管理台依赖](requirements-wx-manager.txt) 并准备本机的 `wx.ipynb` |
+
+在线模型模式从根目录 `.env` 读取 `API_KEY`、`MODEL_BASE_URL` 和 `MODEL_NAME`。正式接入闲鱼还需 `COOKIES_STR`。两个模拟入口都与闲鱼隔离，但查价仍可能访问酒店官网。**[启动后台.bat](启动后台.bat) 在配置保存或跳过后会进入正式客服。**
+
+## 一次订房咨询如何处理
+
+| 步骤 | 处理逻辑 | 代码 |
+| --- | --- | --- |
+| 接收消息 | 按会话合并连续文字和图片，优先处理取消与转人工请求 | [消息队列](customer/runtime.py) |
+| 识别需求 | LangGraph 根据当前状态路由，结合 BGE-M3、规则与模型识别意图。RapidOCR 在本机提取截图字段 | [对话图](xianyu_graph.py) · [截图识别](customer/screenshots.py) |
+| 更新条件 | 只合并本轮新增或修改的字段，条件不足时补问。换店、改期或换房型后重新核价 | [预订状态](customer/booking.py) |
+| 查询与回复 | 校验门店、日期和房型，按工具返回值计算报价。模型负责组织措辞，校验失败时使用备用文案 | [房价计算](customer/rates.py) · [回复校验](customer/replies.py) |
+| 确认与接管 | 在有效报价下完成最终核对，收到明确的下单口令后转人工。后台可查看会话、节点耗时与回退原因 | [管理看板](admin/server.py) · [检查点](customer/checkpoints.py) |
+
+## Qwen 离线实验
+
+两组实验使用 Qwen2.5-1.5B-Instruct，训练方式和评测目标不同。
+
+| 实验 | 训练方式 | 开发集结果 |
+| --- | --- | --- |
+| [意图分类头](models/intent_probe.py) | 冻结基座，用隐藏向量训练逻辑回归分类头，训练样本从 320 条增加到 1,915 条 | 同一组 [48 条用例](models/intent_cases.json) 上，准确率从 79.2% 升至 83.3%，Macro-F1 从 0.794 升至 0.832 |
+| [QLoRA 监督微调](models/yf_train.py) | 使用 2,734 条训练样本学习意图识别、订房字段提取和客服回复 | 同一量化基座启用 v2 适配器后，40 条字段用例中整组匹配由 3 条增至 36 条，字段微平均 F1 从 0.393 升至 0.970 |
+
+v2 训练数据含 2,674 个不同输入和 60 条重复加权样本，其中 126 条来自 CrossWOZ 的单酒店询价轮次。完整复现实验需另备 CrossWOZ 处理数据。评测使用项目自建离线用例，线上表现仍需独立验证。详见 [数据构建](models/yf_data.py)、[评测脚本](models/yf_eval.py) 和 [实验记录](docs/local-qwen.md)。
+
+## 测试
+
+安装客服依赖后，双击 [运行自动化测试.bat](运行自动化测试.bat)，或在根目录执行以下命令。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests
 ```
 
-### 自定义提示词
+自动化测试覆盖跨轮查价、截图字段提取、消息合并、人工接管和管理后台。需要验证本地适配器时，按 [复现步骤](docs/local-qwen.md#复现) 运行独立评测与对话回放。
 
-可以通过编辑 `prompts` 目录下的文件来自定义各个专家的提示词：
+## 许可
 
-- `classify_prompt.txt`: 意图分类提示词
-- `price_prompt.txt`: 价格专家提示词
-- `tech_prompt.txt`: 技术专家提示词
-- `default_prompt.txt`: 默认回复提示词
-
-## 📝 更新日志
-
-### 2026-04-30
-
-**新增**
-- 工具系统：支持 OpenAI Function Calling 格式的两个酒店数据工具（`search_hotel_price`、`crawl_hotels`）
-- Tool 分发器 `tools.py`：统一的工具注册、校验与执行接口
-- `BookingAgent` 预订 Agent：支持工具调用，可查询酒店信息和实时价格
-- `BookingAgent` 专属提示词 `prompts/booking_prompt_example.txt`
-- 意图路由新增 `booking` 类别，支持预订类关键词和日期正则匹配
-- 分类提示词更新，新增 `booking` 和 `no_reply` 意图分类
-- 终端对话测试脚本 `test_chat.py`
-
-**优化**
-- `PriceAgent` 接入工具系统，支持实时查价
-- `search_hotel_price` 爬取逻辑重构：严格参考独立爬虫项目 `hotel_crawler.py`，增加 DOM 等待、多选择器回退、请求头补全
-- `search_hotel_price` 合并 `search_hotels` + `get_hotel_price`：基于 `data/hotels.xlsx` 酒店ID数据库匹配，一步完成酒店查找与详情页爬取
-- 价格提示词更新为单次 tool 调用指令："调用 search_hotel_price 工具获取华住会实时房价"
-
-**修复**
-- `context_manager.py` 新增 `_clean_content()` 方法，修复工具返回内容中 Unicode surrogates 字符导致的数据库写入错误
-- `main.py` WebSocket 兼容：`extra_headers` → `additional_headers`（适配 websockets 13.x）
+[GNU GPL v3](LICENSE)
