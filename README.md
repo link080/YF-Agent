@@ -7,6 +7,21 @@
 [![Tests](https://github.com/link080/YF-Agent/actions/workflows/tests.yml/badge.svg)](https://github.com/link080/YF-Agent/actions/workflows/tests.yml)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
 
+## 选择运行版本
+
+| 版本 | 适用场景 |
+| --- | --- |
+| [预订流程演示 · main](https://github.com/link080/YF-Agent/tree/main) | 在浏览器查看酒店候选、条件变化、Redis 会话与任务恢复。下文介绍此版本。 |
+| [闲鱼客服与实时查价 · codex/yellowfish-agent](https://github.com/link080/YF-Agent/tree/codex/yellowfish-agent#readme) | 使用独立查价工作台、订房截图 OCR、闲鱼客服模拟和人工接管，查看 Qwen2.5 的 QLoRA 训练与离线评测。 |
+
+要单独试用闲鱼客服版，可将它克隆到新目录。Windows 用户安装 Python 3.11 后，双击目录内的 `启动酒店查价.bat` 即可体验查价。
+
+```bash
+git clone --branch codex/yellowfish-agent --single-branch https://github.com/link080/YF-Agent.git YF-Agent-local
+```
+
+## 预订流程演示
+
 **围绕酒店预订咨询，构建可维护多轮状态、可更新检索条件、可追踪与恢复任务的客服 Agent。**
 
 面向酒店代理商的店铺消息场景，串联需求收集、酒店候选推荐、条件修改和预订引导。通过 LangGraph 编排业务流程，Redis 缓存活跃会话，SQLite 保存持久状态、业务数据和检查点，FAISS 对酒店目录进行向量排序。
